@@ -43,10 +43,28 @@ naming what a v1 log actually sends. Verify against the record rather than memor
 | `cl.self-transparency` | Model I9 | [ ] | `certledger/checkpoints.py` (planned) | `tests/test_checkpoints.py::test_our_checkpoint_is_mirrored` (to be written) | phase 4 |
 | `cl.aup-review` | Chrome log-list AUP | [ ] | docs | legal sign-off recorded with a date | before first public release |
 | `cl.claims-discipline` | Model section 9 | [ ] | docs, UI | copy review: no "all certificates" claim | before first public release |
+| `cl.ber-read` | RFC 5280 section 4 (certificates as logged); X.680 Table 10 through asn1core | [x] | `certledger/entries.py` | `tests/test_entries.py::test_a_logged_certificate_with_ampersand_in_a_printablestring_is_stored`, `test_strict_certificates_stay_strict`, `test_garbage_certificate_is_opaque_not_an_exception` | phase 2 repair |
+| `cl.ca-flag` | RFC 5280 section 4.2.1.9 | [x] | `certledger/entries.py` (`_basic_constraints_ca`) | `tests/test_entries.py::test_the_basic_constraints_flag_is_read_as_a_structure` | phase 2 repair |
+| `cl.names` | RFC 5280 section 4.2.1.6; RFC 9525 section 6.3 | [x] | `certledger/names.py` | `tests/test_names.py::test_wildcard_matches_exactly_one_left_label` | phase 2 |
+| `cl.host-evidence` | pkgtrust `pkgtrust.hosts/1` in, `certledger.host-evidence/1` out; Model section 8 | [x] | `certledger/hostevidence.py`, `tools/host_evidence.py` | `tests/test_host_evidence.py::test_an_unwalked_store_answers_not_walked_never_absent` | phase 3 (contract only; see `cl.host-evidence-live`) |
+| `cl.rfc-map` | docs | [x] | `docs/rfc-map.md` | the file itself; statuses read through rfclib on 2026-11-13 (no test: a document row) | phase 2 |
+| `cl.host-evidence-live` | as `cl.host-evidence`, over a populated store | [ ] | `certledger/hostevidence.py` | a walked store answers a named host with `coverage.state` other than `not-walked` (to be written) | after `cl.fetch` |
+| `cl.fetch` | Model I1, I2, section 8 | [ ] | `certledger/fetch.py` (planned) | `tests/test_fetch.py::test_a_run_over_a_pinned_key_fills_the_store` (to be written) | blocked on the anchor and key-pin decision |
+| `cl.tls-observe` | peer-asserted capture of the chain a host presents; RFC 6962 section 3.3 (SCTs in a certificate) | [ ] | beside `certledger/transport.py` or in trustatlas (undecided) | `tests/test_tls_observe.py::test_the_presented_chain_carries_the_peer_assertion` (to be written) | owner decision on where chain capture lives |
+| `cl.static-tiles` | static-CT-API (C2SP, not an RFC; record source and edition by hash) | [ ] | `certledger/tiles.py` (planned) | `tests/test_tiles.py::test_a_tile_leaf_is_stored_with_its_original_bytes` (to be written) | with ctspy tile reader |
+| `cl.inclusion-erratum` | RFC 9162 section 2.1.3.2, erratum 8670 (held for document update) | [ ] | `certledger/heads.py` | `tests/test_tree_heads.py::test_inclusion_even_case_terminates_with_fn_odd` (to be written; all sizes 1-130, every index, against `ctspy.merkle`) | phase 1 hardening |
+| `cl.tlsa-match` | RFC 6698 section 2.1 as updated by RFC 7671 (usages 0-3, selectors 0-1, matching 0-2) | [ ] | `certledger/dane.py` (planned) | `tests/test_dane.py::test_matching_types_and_selectors_over_a_presented_chain` (to be written; pure function, no DNS) | `cl.dane` part 1 |
+| `cl.der-finding` | asn1core proposal: report DER violations as data instead of raising | [ ] | `certledger/entries.py` | `tests/test_entries.py::test_the_strict_failure_is_recorded_by_rule_name` (to be written) | waits on asn1core |
+| `cl.reconcile-242m` | measurement | [ ] | `ROADMAP.md` "Known costs" | the figure is re-measured from signed heads, or deleted | open since 2026-11-05 |
 
 Nineteen obligations, thirteen closed with a named test, six waiting on something named beside them. The
 table used to read "18" while carrying nineteen rows, which is the sort of error a count kept in prose rather
 than derived from the rows makes by itself.
+
+Thirty-two obligations after the 2026-11-13 pass: eighteen closed (five added by that pass), fourteen open (eight
+added). The six older open rows are unchanged; the eight new open rows are each blocked on something named in
+its Milestone cell, and none has a test yet. `projecthub sync --check` will report the eight as unfiled until
+the coordinator files their issues.
 
 The `Where` column names modules by their path in this repository; it used to name a planned layout
 (`verify/tree`, `store/cag`, `acquire/walk`, ...) that the code never adopted. A module marked
@@ -71,6 +89,51 @@ those artifacts over an asserted path (`cl.multi-path`) is still open. What does
 `tools/corpus.py`, a capture tool outside the package, and its output says so - `transport.verified` is
 false because there is no anchor decision to verify TLS against, and the bytes are believed anyway, because
 a published key signed a tree that contains them.
+
+## Repair, 2026-11-13: the suite was red while two rows read done
+
+`cl.dedupe` and `cl.cag-graph` were `[x]` while their named tests failed: 15 tests (`test_entries.py` 6,
+`test_ca_graph.py` 5, `test_midwindow.py` 4) raised `asn1core.errors.DerViolation: PrintableString carries 1
+character(s) outside X.680 Table 10: 26 [printable-charset]`. Reproduced on 2026-11-13 before any change. The
+cause is a conflict between two correct things. asn1core closed `dk.printable-charset` on 2026-11-07, so
+`certificate_parts(..., der=True)` - the default - refuses an `&` in a PrintableString; and the production
+corpus holds a certificate that has one (Nimbus2027 index 120), which a log accepted, hashed and signed a tree
+over. `entries.py` read every logged certificate with the strict default, so one certificate that a log
+accepted took the whole store down. The row statuses were never wrong about the *behaviour*; they were wrong
+about the *date*, since nothing re-ran them after the dependency moved. The standing lesson: a `[x]` is only as
+current as the last time its test ran against the dependencies at HEAD.
+
+Fix, in certledger only (asn1core was not touched): `entries.py` reads strict DER first and falls back to BER
+(`der=False`), keeping the original slices either way, so identity stays SHA-256 of the TBS octets the log held.
+`EntryRecord.der_strict` is False when only the lenient read worked, so the finding stays visible and is not
+repaired away. A certificate that cannot even be framed becomes an `opaque` record keyed on the leaf octets
+instead of raising. `_issuer_from_chain` goes through the same reader. After the change the suite is 135 passed,
+`ruff check`, `ruff format --check` and `mypy --strict` clean, 96% coverage, and the same under `python -O`.
+Both rows are `[x]` again on that evidence, and `cl.ber-read` records the repair.
+
+The same pass replaced the `cA` detection. `_certificate_facts` used to test for the octets `01 01 ff` inside
+the extension value, which says TRUE for a basicConstraints whose pathLenConstraint INTEGER merely ends in those
+octets. `_basic_constraints_ca` now decodes the SEQUENCE and answers from structure (`cl.ca-flag`).
+
+Proposal for asn1core (not implemented, that tree has another agent's work): expose the strict check as data,
+for example `der_violations(buffer)` returning the tolerated deviations with their rule names and offsets.
+certledger could then store the rule and offset (here `printable-charset` at 203) on the record instead of a bare
+boolean; that is row `cl.der-finding`.
+
+## The pkgtrust host-measurement contract
+
+pkgtrust writes `pkgtrust.hosts/1`; certledger owns CT history by name and answers with
+`certledger.host-evidence/1`, one row per host, joined on `host`. ctspy owns SCT parsing, namespy CAA and TLSA,
+trustatlas the store join; none of that is here. What is built (`cl.names`, `cl.host-evidence`): SAN name
+extraction, a name index over *stored* entries deduplicated on certificate identity, wildcard handling per RFC
+9525 section 6.3, and the artifact, whose mandatory `coverage` block makes every answer say which logs were
+walked and which ranges were not. With the store as it is, every real host answers `not-walked`, and
+`may_claim_absent` is False in every row the module can write (invariant I5; `cl.multi-path` is open). A name
+lookup is not an operation RFC 6962 or 9162 logs offer, so real answers need a full or issuer-partitioned walk,
+which needs `cl.fetch`, which waits on the anchor and key-pin decision. `crt.sh` is not a substitute under the
+self-sufficiency rule. What waits on that decision: `cl.fetch`, `cl.host-evidence-live`, `cl.static-tiles`.
+What waits on another owner: `cl.tls-observe` (where chain capture lives), `cl.tlsa-match` and `cl.dane`
+(namespy), `cl.static-tiles` (ctspy tile reader).
 
 ## Why this ordering
 

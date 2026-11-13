@@ -36,7 +36,15 @@ import hashlib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
-from asn1core import Asn1Error, certificate_parts, parse_certificate
+from asn1core import (
+    Asn1Error,
+    Certificate,
+    CertificateParts,
+    Node,
+    certificate_parts,
+    decode,
+    parse_certificate,
+)
 from ctspy import entry as ctentry
 from ctspy import merkle
 from ctspy.errors import CtspyError
@@ -74,6 +82,9 @@ class EntryRecord:
     chain_count: int
     parse_issue: str | None
     receipt: Receipt
+    # False when the certificate parsed only under BER rules: a log accepted and hashed it although a strict
+    # DER reader refuses it (for example an `&` in a PrintableString). Kept visible, never repaired.
+    der_strict: bool = True
 
     @classmethod
     def from_bytes(
@@ -115,6 +126,7 @@ class EntryRecord:
                 chain_count=0,
                 parse_issue=f"{type(failure).__name__}: {failure}",
                 receipt=receipt,
+                der_strict=False,
             )
 
         signed = leaf.entry.entry
@@ -125,10 +137,24 @@ class EntryRecord:
             issuer, issuer_authenticated = signed.issuer_key_hash, True
         else:
             entry_type = "x509"
-            tbs = certificate_parts(stored.certificate).tbs_certificate
             issuer, issuer_authenticated = _issuer_from_chain(stored.chain), False
-
-        subject, ca, has_sct, parse_issue = _certificate_facts(stored.certificate)
+            split = _split_certificate(stored.certificate)
+            if split is None:
+                # The log accepted bytes this codec cannot even frame. The leaf octets are what the tree
+                # hashes, so they are the only identity left; the entry is kept and says why.
+                return cls._opaque_x509(
+                    log_id=log_id,
+                    index=index,
+                    leaf_input=leaf_input,
+                    leaf_sha256=leaf_sha256,
+                    certificate=stored.certificate,
+                    authenticated=stored.authenticated,
+                    issuer=issuer,
+                    chain_count=len(stored.chain),
+                    receipt=receipt,
+                )
+            tbs = split.tbs_certificate
+        subject, ca, has_sct, parse_issue, der_strict = _certificate_facts(stored.certificate)
         return cls(
             log_id=log_id,
             index=index,
@@ -146,6 +172,41 @@ class EntryRecord:
             chain_count=len(stored.chain),
             parse_issue=parse_issue,
             receipt=receipt,
+            der_strict=der_strict,
+        )
+
+    @classmethod
+    def _opaque_x509(
+        cls,
+        *,
+        log_id: bytes,
+        index: int,
+        leaf_input: bytes,
+        leaf_sha256: bytes,
+        certificate: bytes,
+        authenticated: bool,
+        issuer: bytes | None,
+        chain_count: int,
+        receipt: Receipt,
+    ) -> EntryRecord:
+        return cls(
+            log_id=log_id,
+            index=index,
+            leaf=leaf_input,
+            leaf_sha256=leaf_sha256,
+            entry_type="opaque",
+            identity=hashlib.sha256(leaf_input).digest(),
+            certificate=certificate,
+            certificate_authenticated=authenticated,
+            issuer=issuer,
+            issuer_authenticated=False,
+            subject_spki_sha256=None,
+            ca=None,
+            has_sct_extension=False,
+            chain_count=chain_count,
+            parse_issue="certificate could not be framed even under BER rules",
+            receipt=receipt,
+            der_strict=False,
         )
 
     def summary(self) -> str:
@@ -167,31 +228,90 @@ def _issuer_from_chain(chain: tuple[bytes, ...]) -> bytes | None:
     """
     if not chain:
         return None
+    parsed, _, _ = _parse_lenient(chain[0])
+    return None if parsed is None else hashlib.sha256(parsed.subject_public_key_info).digest()
+
+
+def _split_certificate(certificate: bytes) -> CertificateParts | None:
+    """The TBS slice of a logged certificate, strict DER first and BER second, or None if neither frames it.
+
+    A log hashes whatever it accepted (RFC 6962 section 4.6 gives a monitor no licence to refuse an entry it
+    can still verify into the tree), and some production certificates carry spellings a strict DER reader
+    refuses - measured: `&` (0x26) in a PrintableString, which X.680 Table 10 does not allow. The slices are
+    the original octets either way, so identity stays the SHA-256 of what the log actually held.
+    """
+    for der in (True, False):
+        try:
+            return certificate_parts(certificate, der=der)
+        except Asn1Error:
+            continue
+    return None
+
+
+def _parse_lenient(certificate: bytes) -> tuple[Certificate | None, bool, str | None]:
+    """(parsed certificate or None, whether the strict DER read succeeded, the failure if None)."""
     try:
-        return hashlib.sha256(parse_certificate(chain[0]).subject_public_key_info).digest()
+        return parse_certificate(certificate), True, None
+    except Asn1Error:
+        pass
+    try:
+        return parse_certificate(certificate, der=False), False, None
+    except Asn1Error as failure:
+        return None, False, f"{type(failure).__name__}: {failure}"
+
+
+def _basic_constraints_ca(value: bytes) -> bool | None:
+    """cA out of a basicConstraints value (RFC 5280 section 4.2.1.9), read as a structure.
+
+    `BasicConstraints ::= SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }`, so an
+    empty SEQUENCE means cA is FALSE by default and the first child is the BOOLEAN only if its tag says so.
+    Any other shape, trailing octets included, returns None ("said something unreadable") rather than a guess;
+    the former byte search for `01 01 FF` matched inside an INTEGER or an OCTET STRING of another encoding.
+    """
+    try:
+        node, end = decode(value)
     except Asn1Error:
         return None
+    if end != len(value) or node.tag.number != 16 or not node.constructed:
+        return None
+    return _ca_from_sequence(node)
 
 
-def _certificate_facts(certificate: bytes) -> tuple[bytes | None, bool | None, bool, str | None]:
-    """(subject SPKI hash, cA flag, SCT-extension present, parse problem).
+def _ca_from_sequence(node: Node) -> bool | None:
+    children = list(node.children)
+    ca = False
+    if children and children[0].tag.number == 1 and not children[0].constructed:
+        flag = children.pop(0)
+        if flag.payload is None or len(flag.payload) != 1:
+            return None
+        ca = flag.payload != b"\x00"
+    # What may remain is the optional pathLenConstraint INTEGER and nothing else.
+    if len(children) > 1 or any(c.tag.number != 2 or c.constructed for c in children):
+        return None
+    return ca
+
+
+def _certificate_facts(
+    certificate: bytes,
+) -> tuple[bytes | None, bool | None, bool, str | None, bool]:
+    """(subject SPKI hash, cA flag, SCT-extension present, parse problem, strict DER read succeeded).
 
     The cA flag is `None` when the certificate carries no basicConstraints at all, which RFC 5280 section
     4.2.1.9 treats as "not a CA" but which is worth distinguishing from an explicit `cA=FALSE`: the difference
-    is between a certificate that says it is an end entity and one that never said anything.
+    is between a certificate that says it is an end entity and one that never said anything. It is also `None`
+    when the extension is present but unreadable.
     """
-    try:
-        parsed = parse_certificate(certificate)
-    except Asn1Error as failure:
-        return None, None, False, f"{type(failure).__name__}: {failure}"
+    parsed, strict, failure = _parse_lenient(certificate)
+    if parsed is None:
+        return None, None, False, failure, False
     ca: bool | None = None
     has_sct = False
     for extension in parsed.extensions:
         if extension.oid == BASIC_CONSTRAINTS_OID:
-            ca = b"\x01\x01\xff" in extension.value
+            ca = _basic_constraints_ca(extension.value)
         elif extension.oid == SCT_LIST_OID:
             has_sct = True
-    return hashlib.sha256(parsed.subject_public_key_info).digest(), ca, has_sct, None
+    return hashlib.sha256(parsed.subject_public_key_info).digest(), ca, has_sct, None, strict
 
 
 @dataclass(frozen=True, slots=True)

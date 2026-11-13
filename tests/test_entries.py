@@ -19,10 +19,12 @@ import dataclasses
 import hashlib
 import json
 import pathlib
+import typing
 from typing import TypedDict
 
 import pytest
 from _support import a_receipt, accepted_head
+from asn1core import certificate_parts
 from ctspy import entry as ctentry
 from ctspy import merkle
 
@@ -330,3 +332,92 @@ def test_sct_bearing_certificates_are_counted_rather_than_folded_away() -> None:
     for record in store_from_corpus().entries():
         if record.has_sct_extension:
             assert record.entry_type == "x509", "a precertificate cannot carry its own SCT list"
+
+
+def _x509_leaf(certificate: bytes) -> bytes:
+    """A version-1 timestamped_entry for an x509 certificate, built by hand: the codec under test is not used."""
+    body = len(certificate).to_bytes(3, "big") + certificate
+    return (
+        bytes([0, 0])
+        + (0).to_bytes(8, "big")
+        + (0).to_bytes(2, "big")
+        + body
+        + (0).to_bytes(2, "big")
+    )
+
+
+def _record_for_certificate(certificate: bytes) -> EntryRecord:
+    return EntryRecord.from_bytes(
+        log_id=b"\x01" * 32,
+        index=0,
+        leaf_input=_x509_leaf(certificate),
+        extra_data=(0).to_bytes(3, "big"),
+        receipt=a_receipt(),
+    )
+
+
+def _ampersand_entry() -> tuple[CorpusEntry, dict[str, typing.Any]]:
+    log = PRIMARY
+    entry = next(found for found in log["entries"] if found["index"] == 120)
+    return entry, log
+
+
+def test_a_logged_certificate_with_ampersand_in_a_printablestring_is_stored() -> None:
+    """`cl.ber-read`: production index 120 of Nimbus2027 has `&` (0x26) in a PrintableString.
+
+    A strict DER reader refuses it (X.680 Table 10) and used to take the whole store down with it, although
+    the log accepted the certificate and its tree hashes it. The record must exist, be flagged as not strict,
+    and carry the identity of the original TBSCertificate octets, not of anything re-encoded.
+    """
+    entry, log = _ampersand_entry()
+    record = record_from(entry, log["origin"], bytes.fromhex(log["head"]["log_id"]))
+    assert record.entry_type == "x509"
+    assert record.der_strict is False
+    assert record.parse_issue is None
+    assert record.certificate is not None
+    tbs = certificate_parts(record.certificate, der=False).tbs_certificate
+    assert record.identity == hashlib.sha256(tbs).digest()
+    assert record.subject_spki_sha256 is not None
+
+
+def test_strict_certificates_stay_strict() -> None:
+    store = store_from_corpus()
+    strict = [record for record in store.entries() if record.der_strict]
+    lenient = [record for record in store.entries() if not record.der_strict]
+    assert len(lenient) == 1, "the corpus holds exactly one certificate a strict DER reader refuses"
+    assert len(strict) == len(store.entries()) - 1
+
+
+def test_garbage_certificate_is_opaque_not_an_exception() -> None:
+    for garbage in (
+        b"",
+        b"\x30\x03\x01",
+        b"\xff" * 12,
+        b"\x30\x84\xff\xff\xff\xff",
+        bytes(range(40)),
+    ):
+        record = _record_for_certificate(garbage)
+        assert record.entry_type == "opaque", garbage
+        assert record.parse_issue
+        assert record.identity == hashlib.sha256(_x509_leaf(garbage)).digest()
+        assert record.der_strict is False
+
+
+def test_the_basic_constraints_flag_is_read_as_a_structure() -> None:
+    """The earlier byte search for `01 01 FF` matched inside encodings that are not a cA boolean."""
+    from certledger.entries import _basic_constraints_ca
+
+    assert _basic_constraints_ca(bytes.fromhex("3003010101")) is True
+    assert _basic_constraints_ca(bytes.fromhex("3003010100")) is False
+    assert _basic_constraints_ca(bytes.fromhex("3000")) is False  # DEFAULT FALSE: an empty sequence
+    assert _basic_constraints_ca(bytes.fromhex("3003020105")) is False  # only pathLen, cA defaulted
+    assert _basic_constraints_ca(bytes.fromhex("3006010101020105")) is True
+    # `01 01 ff` as the content of an OCTET STRING inside the sequence is not a boolean.
+    assert _basic_constraints_ca(bytes.fromhex("300504030101ff")) is None
+    # ... nor as the tail of an INTEGER (a pathLen-only value: cA defaults to FALSE; the byte search said TRUE),
+    # nor behind trailing octets, nor in a non-sequence.
+    assert _basic_constraints_ca(bytes.fromhex("30060204010101ff")) is False
+    assert _basic_constraints_ca(bytes.fromhex("30030101000101ff")) is None
+    assert _basic_constraints_ca(bytes.fromhex("04030101ff")) is None
+    assert _basic_constraints_ca(b"") is None
+    assert _basic_constraints_ca(bytes.fromhex("3003010101")[:-1]) is None

@@ -11,6 +11,15 @@ root - so do not simplify `WalkReport.complete` or `may_claim_absent` into a com
 gated by derivation (`publishable`, `supports_absence`), never by a field a caller sets, and a freeze outlives
 every subsequent good pass until a `HumanDecision` naming a person and a date clears it.
 
+**Dependencies.** Standard library, `asn1core` and `ctspy` by sibling path (see `pyproject.toml`'s pytest
+`pythonpath`), and the `cryptography` package for the TLS handshake and signature primitives only. No other
+ASN.1 or X.509 library may be added: parsing is asn1core's, and the specification spine is `docs/rfc-map.md`.
+
+**A logged certificate is stored whatever its encoding.** `entries.py` reads strict DER first and BER second and
+sets `EntryRecord.der_strict`; a certificate no reader can frame becomes an `opaque` record. Never turn a
+strictness failure into an exception that stops a walk: a log accepted and hashed those bytes. Rerun the whole
+suite after any asn1core or ctspy change - two rows once read done while 15 tests failed after such a change.
+
 The rest of this file is unchanged, because none of it is affected by there being code.
 
 ## Finding work

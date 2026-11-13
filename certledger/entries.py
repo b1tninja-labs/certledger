@@ -43,6 +43,7 @@ from asn1core import (
     Node,
     certificate_parts,
     decode,
+    der_violations,
     parse_certificate,
 )
 from ctspy import entry as ctentry
@@ -52,7 +53,7 @@ from ctspy.errors import CtspyError
 from .errors import CertLedgerError
 from .receipt import Receipt
 
-__all__ = ["EntryConflict", "EntryRecord", "EntryStats", "EntryStore"]
+__all__ = ["DerFinding", "EntryConflict", "EntryRecord", "EntryStats", "EntryStore"]
 
 BASIC_CONSTRAINTS_OID = (2, 5, 29, 19)
 SCT_LIST_OID = (1, 3, 6, 1, 4, 1, 11129, 2, 4, 2)
@@ -60,6 +61,21 @@ SCT_LIST_OID = (1, 3, 6, 1, 4, 1, 11129, 2, 4, 2)
 
 class EntryConflict(CertLedgerError):
     """A log served two different leaves at one index. The tree changed underneath the store."""
+
+
+@dataclass(frozen=True, slots=True)
+class DerFinding:
+    """One way a logged certificate departs from canonical DER, as data: the rule's name and where it was seen.
+
+    `rule` is asn1core's vocabulary (`printable-charset` for an `&` in a PrintableString, X.680 Table 10) and
+    `offset` is a position in the stored certificate octets, or None when asn1core gives none. It is the record
+    of *why* `EntryRecord.der_strict` is False, so a store can count certificates by violated rule instead of by
+    a bare boolean (`cl.der-finding`).
+    """
+
+    rule: str
+    message: str
+    offset: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +101,10 @@ class EntryRecord:
     # False when the certificate parsed only under BER rules: a log accepted and hashed it although a strict
     # DER reader refuses it (for example an `&` in a PrintableString). Kept visible, never repaired.
     der_strict: bool = True
+    # Why `der_strict` is False, when asn1core can say: its `der_violations` findings over the stored
+    # certificate, in order. Empty for a strict certificate, and also empty for one no reader could frame
+    # (that case has `parse_issue` instead). Never a repair: the certificate stays as the log held it.
+    der_findings: tuple[DerFinding, ...] = ()
 
     @classmethod
     def from_bytes(
@@ -155,6 +175,7 @@ class EntryRecord:
                 )
             tbs = split.tbs_certificate
         subject, ca, has_sct, parse_issue, der_strict = _certificate_facts(stored.certificate)
+        findings = () if der_strict else _der_findings(stored.certificate)
         return cls(
             log_id=log_id,
             index=index,
@@ -173,6 +194,7 @@ class EntryRecord:
             parse_issue=parse_issue,
             receipt=receipt,
             der_strict=der_strict,
+            der_findings=findings,
         )
 
     @classmethod
@@ -230,6 +252,20 @@ def _issuer_from_chain(chain: tuple[bytes, ...]) -> bytes | None:
         return None
     parsed, _, _ = _parse_lenient(chain[0])
     return None if parsed is None else hashlib.sha256(parsed.subject_public_key_info).digest()
+
+
+def _der_findings(certificate: bytes) -> tuple[DerFinding, ...]:
+    """asn1core's `der_violations` over the stored certificate, as `DerFinding`s; empty if it cannot say.
+
+    asn1core refuses to list violations for bytes it cannot frame at all (those are not violations of DER
+    alone), and a certificate in that state is recorded with `parse_issue` elsewhere, so the refusal is an
+    empty tuple here and not an exception that would stop a walk.
+    """
+    try:
+        found = der_violations(certificate)
+    except Asn1Error:
+        return ()
+    return tuple(DerFinding(item.rule, item.message, item.offset) for item in found)
 
 
 def _split_certificate(certificate: bytes) -> CertificateParts | None:

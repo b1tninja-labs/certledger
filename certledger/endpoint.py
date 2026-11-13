@@ -1,0 +1,441 @@
+"""`cl.tls-observe`: what a host presents, captured once, retained as raw bytes, and claimed as nothing more.
+
+PORTFOLIO.md section 9 item 15 settled where chain capture lives: **here, in certledger's transport layer**.
+trustatlas joins captured chains against trust stores (`ta.host_chain_in`, `ta.host_reach`) and never connects
+to a host. This module is the capture half and the artifact `certledger.host-chain/1` that the join reads. The
+code in this file is offline by construction: the one function that touches a socket takes the `Resolver` and
+`Transport` the rest of the package already injects, and every test runs it against a listener on the loopback
+address. **Nothing here has been pointed at a third-party host.** A live run is the owner's decision.
+
+What an observation is, and is not. The handshake runs with certificate verification *off* and no trust store
+loaded: the point is to record what the peer presented, including a chain no store would accept, and loading a
+store would turn a record into a verdict. So everything in a row is *peer-asserted* (trust model L1): the
+chain, its order and its embedded SCT list are what the peer said, not facts about the host. The row says
+`tls_verified: false` and `peer_asserted: true` so no consumer can mistake it for an authenticated answer, and
+the word "trusted" appears nowhere in the artifact. The one thing that is asserted by *this* process and not by
+the peer is the address: `Transport.connect` proves the socket reached the address that was chosen, and the row
+repeats it after the TLS layer is up, where a proxy that re-originated the connection would show itself (the
+same two checks `FetchPath` makes).
+
+Rules the portfolio set, enforced here:
+
+- **One TLS handshake per host per run.** `ObservationRun` keeps the hosts it has seen; asking again returns the
+  stored observation and does not dial. `ObservationRun.handshakes` counts the dials, and a test pins that it
+  never exceeds the number of distinct hosts.
+- **Raw bytes are retained.** A captured row carries each presented certificate as base64 DER with its SHA-256
+  and, when asn1core can frame it, its SPKI SHA-256 (the join key trustatlas uses). A row cannot say `captured`
+  without the bytes, and `validate` refuses one that does.
+- **Hostile input ends as a recorded limit, never a crash.** A name that is not a DNS reference is `skipped` with
+  the reason; more than `MAX_CERTIFICATES` certificates, or one larger than `MAX_CERTIFICATE_BYTES`, ends the row
+  as `limit` with the count, because a truncated chain presented as complete is the worse failure.
+- **The peer's order is kept.** Position 0 is what the peer sent first (RFC 7671 section 5.2.2 states the
+  sender's certificate comes first; a peer that violates it is recorded as it sent it). The chain is read with
+  `SSLSocket.get_unverified_chain`, which exists from Python 3.13; `requires-python` here is ">3.12".
+- **Embedded SCTs** (RFC 6962 section 3.3) of position 0 are listed by log ID, so a join with `ctspy.sct.verify_embedded`
+  has what it needs. They are parsed from the certificate's DER structure by `ctspy.certscan`, and a failure
+  to parse is recorded as the absence of that field, not as "no SCTs".
+
+Statuses: `captured`, `refused` (the connection was refused or the address check failed), `timeout`, `no_tls`
+(the peer answered but not with TLS), `skipped` (this process chose not to dial: a refused name, a budget),
+and `limit` (a limit above ended the row). trustatlas's roadmap names the first five; `limit` is a sixth that
+certledger proposes, because folding it into `refused` would hide the difference between a closed port and an
+oversize chain. The schema name is `certledger.host-chain/1`; trustatlas refers to it as `host-chain/1` and
+that spelling has not been ratified (ROADMAP row `cl.tls-observe`).
+"""
+
+from __future__ import annotations
+
+import base64
+import datetime
+import hashlib
+import json
+import socket
+import ssl
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, cast
+
+from asn1core import Asn1Error, spki_sha256
+from ctspy import certscan, sct
+from ctspy.errors import CtspyError
+
+from .errors import CertLedgerError, PeerAddressMismatch, Unreachable
+from .hostevidence import normalise_host
+from .path import Vantage
+from .transport import Resolver, Transport
+
+__all__ = [
+    "MAX_CERTIFICATES",
+    "MAX_CERTIFICATE_BYTES",
+    "SCHEMA",
+    "STATUSES",
+    "EndpointObservation",
+    "ObservationRun",
+    "PresentedCertificate",
+    "document",
+    "observe",
+    "render",
+    "validate",
+]
+
+SCHEMA = "certledger.host-chain/1"
+STATUSES = ("captured", "refused", "timeout", "no_tls", "skipped", "limit")
+MAX_CERTIFICATES = 32
+MAX_CERTIFICATE_BYTES = 1024 * 1024
+DEFAULT_TIMEOUT = 10.0
+LIMITS = (
+    "peer-asserted: the chain is what the peer presented, with verification off and no trust store loaded",
+    "one handshake per host per run",
+    f"at most {MAX_CERTIFICATES} certificates of {MAX_CERTIFICATE_BYTES} octets each are retained; past that the row is `limit`",
+)
+
+Clock = Callable[[], datetime.datetime]
+
+
+class ObservationError(CertLedgerError):
+    """A caller broke the observation contract (not something a peer did)."""
+
+
+@dataclass(frozen=True, slots=True)
+class PresentedCertificate:
+    """One certificate as the peer sent it: its position, raw DER, and the digests a join keys on."""
+
+    position: int
+    der: bytes
+    sha256: str
+    spki_sha256: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class EndpointObservation:
+    """The result of at most one handshake with one host, including every way it can fail to produce a chain."""
+
+    host: str
+    port: int
+    status: str
+    detail: str | None
+    started_utc: str
+    duration_ms: int
+    path_id: str
+    vantage: str
+    peer_address: str | None = None
+    tls_version: str | None = None
+    certificates: tuple[PresentedCertificate, ...] = ()
+    chain_length: int | None = None
+    embedded_sct_log_ids: tuple[str, ...] | None = None
+
+    def row(self) -> dict[str, Any]:
+        """The JSON-able row. Deterministic for a given observation; the clock reading is data, not ambient."""
+        out: dict[str, Any] = {
+            "host": self.host,
+            "port": self.port,
+            "status": self.status,
+            "peer_asserted": True,
+            "tls_verified": False,
+            "path_id": self.path_id,
+            "vantage": self.vantage,
+            "started_utc": self.started_utc,
+            "duration_ms": self.duration_ms,
+        }
+        if self.detail is not None:
+            out["detail"] = self.detail
+        if self.peer_address is not None:
+            out["peer_address"] = self.peer_address
+        if self.tls_version is not None:
+            out["tls_version"] = self.tls_version
+        if self.chain_length is not None:
+            out["chain_length"] = self.chain_length
+        if self.certificates:
+            out["certificates"] = [
+                {
+                    "position": item.position,
+                    "der_b64": base64.b64encode(item.der).decode("ascii"),
+                    "sha256": item.sha256,
+                    "spki_sha256": item.spki_sha256,
+                }
+                for item in self.certificates
+            ]
+        if self.embedded_sct_log_ids is not None:
+            out["embedded_sct_log_ids"] = list(self.embedded_sct_log_ids)
+        return out
+
+
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
+
+
+def _stamp(moment: datetime.datetime) -> str:
+    return moment.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _present(position: int, der: bytes) -> PresentedCertificate:
+    try:
+        spki: str | None = spki_sha256(der)
+    except Asn1Error:
+        spki = None  # not framed: the raw bytes are still retained, and the join reports it unread
+    return PresentedCertificate(position, der, hashlib.sha256(der).hexdigest(), spki)
+
+
+def _embedded_scts(leaf: bytes) -> tuple[str, ...] | None:
+    """Log IDs of the SCTs embedded in the leaf (RFC 6962 section 3.3), or None when they could not be read."""
+    try:
+        payload = certscan.embedded_sct_list(leaf)
+        if payload is None:
+            return ()
+        return tuple(item.log_id.hex() for item in sct.parse_list(payload))
+    except (CtspyError, ValueError):
+        return None
+
+
+def _unverified_context() -> ssl.SSLContext:
+    """A client context that verifies nothing and trusts nothing: the point of the capture is what is presented.
+
+    `PROTOCOL_TLS_CLIENT` starts with checking on, so both flags are turned off in the order the interpreter
+    requires (`check_hostname` first). No `load_default_certs`, no `set_default_verify_paths`, no environment:
+    there is no trust store here to be altered (trust model I1), only an absence of one.
+    """
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+def observe(
+    host: str,
+    *,
+    port: int = 443,
+    resolver: Resolver,
+    transport: Transport,
+    vantage: Vantage,
+    path_id: str = "tls-observe",
+    timeout: float = DEFAULT_TIMEOUT,
+    clock: Clock = _utc_now,
+) -> EndpointObservation:
+    """One handshake with `host`, recorded whatever happens. Never raises for anything a peer or a network did.
+
+    `resolver` and `transport` are the package's own injected seams (I1): the name is resolved by this call and
+    the socket is dialled to the address it returned and asserted to have reached it. The TLS name sent is the
+    host, so a server that selects its certificate by SNI answers as it would to a client, and an IP literal
+    sends no name. A caller bug (a non-positive timeout) raises `ObservationError`.
+    """
+    if timeout <= 0:
+        raise ObservationError("timeout must be positive")
+    started = clock()
+    begun = time.monotonic()
+    label = vantage.label()
+
+    def done(status: str, detail: str | None = None, **fields: Any) -> EndpointObservation:
+        return EndpointObservation(
+            host=host,
+            port=port,
+            status=status,
+            detail=detail,
+            started_utc=_stamp(started),
+            duration_ms=int((time.monotonic() - begun) * 1000),
+            path_id=path_id,
+            vantage=label,
+            **fields,
+        )
+
+    name, refusal = normalise_host(host)
+    literal = _is_ip(host)
+    if name is None and not literal:
+        return done("skipped", f"not queried: {refusal}")
+    query = host if literal else str(name)
+    try:
+        address = resolver(query)
+    except Unreachable as failure:
+        return done("refused", f"did not resolve: {failure}")
+    try:
+        sock = transport.connect(address, port, timeout)
+    except PeerAddressMismatch as failure:
+        return done("refused", f"address assertion failed: {failure}")
+    except Unreachable as failure:
+        return done(_status_for(failure.__cause__), f"{failure}")
+    except OSError as failure:
+        return done(_status_for(failure), f"{type(failure).__name__}: {failure}")
+    try:
+        sock.settimeout(timeout)
+        with _unverified_context().wrap_socket(
+            sock, server_hostname=None if literal else query
+        ) as tls:
+            peer = tls.getpeername()
+            if peer[0] != address:
+                return done(
+                    "refused", f"address assertion failed after TLS: {peer[0]} is not {address}"
+                )
+            # Python 3.13 added the method; typeshed pinned at 3.12 (pyproject) does not know it.
+            chain = cast(Any, tls).get_unverified_chain() or []
+            if not chain:
+                single = tls.getpeercert(binary_form=True)
+                chain = [single] if single else []
+            version = tls.version()
+    except TimeoutError as failure:
+        return done("timeout", f"{type(failure).__name__}: {failure}", peer_address=address)
+    except ssl.SSLError as failure:
+        return done("no_tls", f"{type(failure).__name__}: {failure}", peer_address=address)
+    except OSError as failure:
+        return done(
+            _status_for(failure), f"{type(failure).__name__}: {failure}", peer_address=address
+        )
+    return _captured(done, [bytes(item) for item in chain], address, version)
+
+
+def _is_ip(host: str) -> bool:
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, host)
+        except (OSError, ValueError):  # ValueError: an embedded NUL, which is no address
+            continue
+        return True
+    return False
+
+
+def _status_for(failure: BaseException | None) -> str:
+    if isinstance(failure, TimeoutError):
+        return "timeout"
+    return "refused"
+
+
+def _captured(
+    done: Callable[..., EndpointObservation], chain: list[bytes], address: str, version: str | None
+) -> EndpointObservation:
+    if not chain:
+        return done(
+            "no_tls",
+            "the handshake completed and the peer presented no certificate",
+            peer_address=address,
+        )
+    if len(chain) > MAX_CERTIFICATES:
+        return done(
+            "limit",
+            f"the peer presented {len(chain)} certificates; at most {MAX_CERTIFICATES} are retained",
+            peer_address=address,
+            tls_version=version,
+            chain_length=len(chain),
+        )
+    biggest = max(len(item) for item in chain)
+    if biggest > MAX_CERTIFICATE_BYTES:
+        return done(
+            "limit",
+            f"a presented certificate is {biggest} octets; at most {MAX_CERTIFICATE_BYTES} are retained",
+            peer_address=address,
+            tls_version=version,
+            chain_length=len(chain),
+        )
+    return done(
+        "captured",
+        None,
+        peer_address=address,
+        tls_version=version,
+        certificates=tuple(_present(index, der) for index, der in enumerate(chain)),
+        chain_length=len(chain),
+        embedded_sct_log_ids=_embedded_scts(chain[0]),
+    )
+
+
+@dataclass
+class ObservationRun:
+    """The state of one run: which hosts were dialled, so no host is dialled twice.
+
+    The portfolio's scanning allowance is one TLS handshake per host per run. Making the run an object, not a
+    convention, is what lets a test pin it: `observe` here consults `seen` before it dials, and `handshakes`
+    only counts real dials.
+    """
+
+    resolver: Resolver
+    transport: Transport
+    vantage: Vantage
+    path_id: str = "tls-observe"
+    timeout: float = DEFAULT_TIMEOUT
+    clock: Clock = _utc_now
+    seen: dict[tuple[str, int], EndpointObservation] = field(default_factory=dict)
+    handshakes: int = 0
+
+    def observe(self, host: str, port: int = 443) -> EndpointObservation:
+        key = (host.strip().lower().removesuffix("."), port)
+        found = self.seen.get(key)
+        if found is not None:
+            return found
+        self.handshakes += 1
+        result = observe(
+            host,
+            port=port,
+            resolver=self.resolver,
+            transport=self.transport,
+            vantage=self.vantage,
+            path_id=self.path_id,
+            timeout=self.timeout,
+            clock=self.clock,
+        )
+        self.seen[key] = result
+        return result
+
+    def observe_all(self, hosts: Iterable[str], port: int = 443) -> tuple[EndpointObservation, ...]:
+        return tuple(self.observe(host, port) for host in hosts)
+
+
+def document(observations: Iterable[EndpointObservation]) -> dict[str, Any]:
+    """The `certledger.host-chain/1` artifact: rows sorted by (host, port), the limits stated, nothing implied."""
+    rows = sorted((item.row() for item in observations), key=lambda row: (row["host"], row["port"]))
+    return {"schema": SCHEMA, "limits": list(LIMITS), "rows": rows}
+
+
+def render(doc: Mapping[str, Any]) -> str:
+    """Byte-stable text: sorted keys, two-space indent, one trailing newline."""
+    return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+
+
+def validate(doc: Mapping[str, Any]) -> list[str]:
+    """Every way `doc` is not a well-formed `certledger.host-chain/1`; an empty list means it is.
+
+    This is the check a consumer runs before it believes a row, and the one that refuses a `captured` row
+    without raw bytes: a join over a digest it cannot recompute is a join over a claim.
+    """
+    problems: list[str] = []
+    if doc.get("schema") != SCHEMA:
+        problems.append(f"schema is {doc.get('schema')!r}, not {SCHEMA!r}")
+        return problems
+    rows = doc.get("rows")
+    if not isinstance(rows, list):
+        return [*problems, "rows is not a list"]
+    for index, row in enumerate(rows):
+        where = f"row {index} ({row.get('host') if isinstance(row, dict) else '?'})"
+        if not isinstance(row, dict):
+            problems.append(f"{where}: not an object")
+            continue
+        if row.get("status") not in STATUSES:
+            problems.append(f"{where}: status {row.get('status')!r} is not one of {STATUSES}")
+        if row.get("peer_asserted") is not True or row.get("tls_verified") is not False:
+            problems.append(f"{where}: must say peer_asserted true and tls_verified false")
+        certificates = row.get("certificates")
+        if row.get("status") == "captured":
+            if not certificates:
+                problems.append(f"{where}: captured without retained certificates")
+                continue
+            problems.extend(_check_certificates(where, certificates))
+        elif certificates:
+            problems.append(f"{where}: carries certificates but is not captured")
+    return problems
+
+
+def _check_certificates(where: str, certificates: Any) -> list[str]:
+    problems: list[str] = []
+    if not isinstance(certificates, list):
+        return [f"{where}: certificates is not a list"]
+    for expected, item in enumerate(certificates):
+        if not isinstance(item, dict) or item.get("position") != expected:
+            problems.append(f"{where}: certificate {expected} is out of order or malformed")
+            continue
+        try:
+            raw = base64.b64decode(str(item.get("der_b64", "")), validate=True)
+        except ValueError:
+            problems.append(f"{where}: certificate {expected} is not base64")
+            continue
+        if not raw:
+            problems.append(f"{where}: certificate {expected} has no raw bytes")
+        elif hashlib.sha256(raw).hexdigest() != item.get("sha256"):
+            problems.append(f"{where}: certificate {expected} sha256 does not match its bytes")
+    return problems

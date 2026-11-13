@@ -50,11 +50,12 @@ naming what a v1 log actually sends. Verify against the record rather than memor
 | `cl.rfc-map` | docs | [x] | `docs/rfc-map.md` | the file itself; statuses read through rfclib on 2026-11-13 (no test: a document row) | phase 2 |
 | `cl.host-evidence-live` | as `cl.host-evidence`, over a populated store | [ ] | `certledger/hostevidence.py` | a walked store answers a named host with `coverage.state` other than `not-walked` (to be written) | after `cl.fetch` |
 | `cl.fetch` | Model I1, I2, section 8 | [ ] | `certledger/fetch.py` (planned) | `tests/test_fetch.py::test_a_run_over_a_pinned_key_fills_the_store` (to be written) | blocked on the anchor and key-pin decision |
-| `cl.tls-observe` | peer-asserted capture of the chain a host presents; RFC 6962 section 3.3 (SCTs in a certificate) | [ ] | beside `certledger/transport.py` or in trustatlas (undecided) | `tests/test_tls_observe.py::test_the_presented_chain_carries_the_peer_assertion` (to be written) | owner decision on where chain capture lives |
+| `cl.tls-observe` | peer-asserted capture of the chain a host presents; RFC 6962 section 3.3 (SCTs in a certificate); artifact `certledger.host-chain/1` | [x] | `certledger/endpoint.py` (beside `transport.py`: PORTFOLIO.md section 9 item 15 put chain capture in certledger's transport layer) | `tests/test_tls_observe.py::test_the_presented_chain_carries_the_peer_assertion`; offline only, against loopback listeners; one handshake per host per run pinned by `test_one_handshake_per_host_per_run` | 2026-11-13; no live run (`cl.tls-observe-live`) |
+| `cl.tls-observe-live` | PORTFOLIO.md section 9 item 15: one TLS handshake per host per run, no scanning beyond that | [ ] | `certledger/endpoint.py` (`ObservationRun`), a driver under `tools/` (not written) | the owner's first live run over pkgtrust's host list: `validate` returns no problems and the artifact is handed to trustatlas's `ta.host_chain_in` (to be written) | the owner decides when and from which vantage; also ratifies the schema name `certledger.host-chain/1` (trustatlas calls it `host-chain/1`) and the sixth status `limit` |
 | `cl.static-tiles` | static-CT-API (C2SP, not an RFC; record source and edition by hash) | [ ] | `certledger/tiles.py` (planned) | `tests/test_tiles.py::test_a_tile_leaf_is_stored_with_its_original_bytes` (to be written) | with ctspy tile reader |
-| `cl.inclusion-erratum` | RFC 9162 section 2.1.3.2, erratum 8670 (held for document update) | [ ] | `certledger/heads.py` | `tests/test_tree_heads.py::test_inclusion_even_case_terminates_with_fn_odd` (to be written; all sizes 1-130, every index, against `ctspy.merkle`) | phase 1 hardening |
-| `cl.tlsa-match` | RFC 6698 section 2.1 as updated by RFC 7671 (usages 0-3, selectors 0-1, matching 0-2) | [ ] | `certledger/dane.py` (planned) | `tests/test_dane.py::test_matching_types_and_selectors_over_a_presented_chain` (to be written; pure function, no DNS) | `cl.dane` part 1 |
-| `cl.der-finding` | asn1core proposal: report DER violations as data instead of raising | [ ] | `certledger/entries.py` | `tests/test_entries.py::test_the_strict_failure_is_recorded_by_rule_name` (to be written) | waits on asn1core |
+| `cl.inclusion-erratum` | RFC 9162 section 2.1.3.2, erratum 8670 (held for document update) | [x] | `certledger/heads.py` | `tests/test_tree_heads.py::test_inclusion_even_case_terminates_with_fn_odd` (every size 1-130, every index, against `ctspy.merkle`; the printed and the corrected shift loop agree on every path, and the `fn == 0` exit is never taken); `test_inclusion_refuses_a_path_of_the_wrong_length_or_for_another_index` | phase 1 hardening, done 2026-11-13 |
+| `cl.tlsa-match` | RFC 6698 sections 2.1 and 4.1 as updated by RFC 7671 sections 5, 9 (usages 0-3, selectors 0-1, matching 0-2; digest agility) | [x] | `certledger/dane.py` | `tests/test_dane.py::test_matching_types_and_selectors_over_a_presented_chain` (pure function, no DNS, no PKIX; expected digests from `cryptography`'s own DER and SPKI) | `cl.dane` part 1, done 2026-11-13 |
+| `cl.der-finding` | asn1core `der_violations` (asn1core commit 2014676, 2026-11-13): report DER violations as data instead of raising | [x] | `certledger/entries.py` (`DerFinding`, `EntryRecord.der_findings`) | `tests/test_entries.py::test_the_strict_failure_is_recorded_by_rule_name` | done 2026-11-13 |
 | `cl.reconcile-242m` | measurement | [ ] | `ROADMAP.md` "Known costs" | the figure is re-measured from signed heads, or deleted | open since 2026-11-05 |
 
 Nineteen obligations, thirteen closed with a named test, six waiting on something named beside them. The
@@ -62,7 +63,8 @@ table used to read "18" while carrying nineteen rows, which is the sort of error
 than derived from the rows makes by itself.
 
 Thirty-two obligations after the 2026-11-13 pass: eighteen closed (five added by that pass), fourteen open (eight
-added). The six older open rows are unchanged; the eight new open rows are each blocked on something named in
+added). The second 2026-11-13 pass (below) closed four of the open rows and opened one: thirty-three, twenty-two
+closed, eleven open. The six older open rows are unchanged; the eight new open rows are each blocked on something named in
 its Milestone cell, and none has a test yet. `projecthub sync --check` will report the eight as unfiled until
 the coordinator files their issues.
 
@@ -119,6 +121,46 @@ Proposal for asn1core (not implemented, that tree has another agent's work): exp
 for example `der_violations(buffer)` returning the tolerated deviations with their rule names and offsets.
 certledger could then store the rule and offset (here `printable-charset` at 203) on the record instead of a bare
 boolean; that is row `cl.der-finding`.
+
+## Second pass, 2026-11-13: four rows closed, none of them waiting on the anchor decision
+
+`cl.inclusion-erratum`, `cl.tlsa-match`, `cl.der-finding` and `cl.tls-observe` are closed with named tests; the
+anchor and key-pin decision still gates `cl.fetch` and everything that needs a pinned log key, and none of this
+touched it. Suite: 135 passed before, 176 after; `ruff`, `mypy` (the whole of `files`) and `-O` clean.
+
+- **`cl.inclusion-erratum`.** Erratum 8670 is *held*, so the test tests behaviour and adopts none of its wording:
+  for every tree size 1-130 and every index it checks that `HeadStore.verify_inclusion` accepts the path
+  `ctspy.merkle` generates, that the printed step 4.b.ii ("until either LSB(fn) is set or fn is 0") and the
+  erratum's reading ("until LSB(fn) is set") reach the same root, and that the `fn == 0` exit is never taken. The
+  erratum's claim holds on the whole small-tree space; the shortened, extended and misplaced paths are refused.
+- **`cl.tlsa-match`.** `certledger/dane.py`: record parsing, usability (RFC 6698 section 4.1 paragraph 7, the digest
+  length of RFC 7671 section 9), digest agility, and the match of a presented chain. It is deliberately not
+  authentication: DNSSEC state, path validation and the name check are other layers, and the module says so.
+  `Outcome` keeps "no usable records" (TLS proceeds without DANE) apart from "usable records, no match" (abort),
+  because folding them is how a downgrade hides (I7). Open question for `cl.dane`: usages 0 and 2 may match any
+  chain position, position 0 included; whether a leaf may be a trust anchor is the path builder's call and the
+  matcher reports every position instead of choosing.
+- **`cl.der-finding`.** `EntryRecord.der_findings` holds asn1core's findings (`rule`, `message`, `offset`) for every
+  certificate a strict reader refused. The corpus's one such certificate (Nimbus2027 index 120) reports
+  `printable-charset`. `cl.ber-read`'s `der_strict` boolean stays, and now has a reason beside it. Not done:
+  switching the lenient read to asn1core's new `lenient_values` middle road, which would distinguish "bent a value
+  rule" from "bent a spelling rule" structurally; a row below.
+- **`cl.tls-observe`.** `certledger/endpoint.py` is design and offline code, and is the contract trustatlas's
+  `ta.host_chain_in` was waiting for: artifact `certledger.host-chain/1`, one row per host, statuses `captured`,
+  `refused`, `timeout`, `no_tls`, `skipped` and a sixth that certledger proposes, `limit`. Every row says
+  `peer_asserted: true` and `tls_verified: false`: the handshake runs with verification off and no trust store,
+  because the artifact is a record of what was presented and not a verdict. A captured row retains each
+  certificate as raw DER with its SHA-256 and, where asn1core can frame it, its SPKI SHA-256; `validate` refuses a
+  captured row without them. `ObservationRun` is the one-handshake-per-host-per-run rule as an object. **No third-party
+  host was contacted**: every test dials a listener on 127.0.0.1, and a live run is the owner's (`cl.tls-observe-live`).
+
+New open rows from this pass:
+
+| Id | Spec | Status | Where | Evidence | Milestone |
+|---|---|---|---|---|---|
+| `cl.der-finding-lenient-values` | asn1core `lenient_values` (value rules bent, spelling rules kept) | [ ] | `certledger/entries.py` (`_parse_lenient`) | a test that the ampersand certificate is read with `lenient_values=True` and DER spelling intact, and that a BER-spelled certificate still falls through to the BER read (to be written) | follow-up |
+| `cl.dane-position-zero` | RFC 6698 section 2.1.1 (usage 2: "a certificate"), RFC 7671 section 5.2.3 | [ ] | `certledger/dane.py` | decide with the path builder (`pkix`) whether a usage 0 or 2 association may select position 0, and pin the answer (to be written) | with `cl.dane` |
+| `cl.tls-observe-driver` | PORTFOLIO.md section 9 item 15 | [ ] | `tools/` (not written) | a driver that reads `pkgtrust.hosts/1`, runs `ObservationRun` and writes `certledger.host-chain/1`; it must not run without the owner naming the vantage and the host list (to be written) | with `cl.tls-observe-live` |
 
 ## The pkgtrust host-measurement contract
 

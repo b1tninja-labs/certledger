@@ -12,7 +12,9 @@ month. Rows that are not RFCs say so and say where their text lives.
 | RFC 6962 (CT 1.0) | EXPERIMENTAL, **OBSOLETE** | obsoleted by RFC 9162 | 1 verified (eid 3686); 2 reported | the deployed wire format at logs today is v1: `entries.py` (MerkleTreeLeaf, section 3.2 paragraph 9 for precertificates, section 4.6 for entries a client cannot read) |
 | RFC 5280 | PROPOSED STANDARD, current | updated by RFC 10007, 6818, 8398, 8399, 9549, 9598, 9608, 9618, 9925 | 6 verified, none on sections 4.1, 4.2.1.6 or 4.2.1.9 | `entries.py`: certificate structure, basicConstraints (4.2.1.9, `cA` is `DEFAULT FALSE`); `names.py`: subjectAltName dNSName (4.2.1.6) |
 | RFC 9525 (service identity) | PROPOSED STANDARD, current | obsoletes RFC 6125 | 0 verified; 1 on file | `names.py`: section 6.3 (wildcard only as the whole left-most label, one `*`, matches exactly one label, otherwise the presented identifier is invalid and ignored) |
-| RFC 6698 (TLSA) | PROPOSED STANDARD, current | updated by RFC 7218, 7671, 8749 | 0 verified; 1 on file (eid 3594, rejected) | `cl.dane`, `cl.tlsa-match` (not built). RFC 7671 is the operational guidance a matcher must follow |
+| RFC 6698 (TLSA) | PROPOSED STANDARD, current | updated by RFC 7218 (acronyms for the three fields), 7671, 8749 (DLV to Historic) | 0 verified; 1 on file (eid 3594, rejected) | `dane.py` (`cl.tlsa-match`, built 2026-11-13): sections 2.1 (record, code points) and 4.1 (usable associations, zero-usable versus no-match). `cl.dane` itself is not built. Section 4.1 paragraphs 2-5 make DNSSEC state the gate, which `dane.py` does not see |
+| RFC 7671 (DANE operational guidance) | PROPOSED STANDARD, current | updates RFC 6698 | none (as of 2026-10-29) | `dane.py`: section 9 (digest algorithm agility, default strength SHA-512 then SHA-256, unusable records discarded first), section 5.1 (DANE-EE: name and expiry not checked), section 5.2.2 (the sender's certificate comes first), section 4 (all four usages together is NOT RECOMMENDED: a policy for the caller) |
+| RFC 7218, RFC 8749 | PROPOSED STANDARD, current | each updates RFC 6698 | none | `info` read 2026-11-13; not read in full, and no certledger row depends on them |
 | RFC 8659 (CAA) | PROPOSED STANDARD, current | obsoletes RFC 6844 | 1 verified | not consumed here; namespy owns CAA. Listed because pkgtrust's host measurement joins CT history to it |
 
 ## Errata that bind code in this repository
@@ -25,6 +27,8 @@ month. Rows that are not RFCs say so and say where their text lives.
   with fn odd. Not a behaviour change, but `HeadStore.verify_inclusion` implements this step and needs an
   exhaustive test over small trees: row `cl.inclusion-erratum`. Held errata are not authoritative; the row
   tests the behaviour, it does not adopt the erratum's wording.
+
+- **RFC 6698 eid 3594 (rejected, section 2.1.1).** A proposal to change usage 2's wording; rejected as overtaken by events. Not applied, and `dane.py` follows the text as published plus RFC 7671.
 
 ## Not RFCs
 

@@ -171,3 +171,86 @@ def test_every_object_has_a_receipt(log: LogFixture) -> None:
             accepted_utc="2026-11-05T00:00:00+00:00",
             bootstrap=False,
         )
+
+
+def _walk_inclusion(
+    index: int, size: int, path: tuple[bytes, ...], leaf: bytes, *, stop_at_zero: bool
+) -> tuple[bytes | None, int]:
+    """RFC 9162 section 2.1.3.2 steps 2-5 with step 4.b.ii written both ways.
+
+    `stop_at_zero=True` is the printed text, "until either LSB(fn) is set or fn is 0"; False is the held
+    erratum 8670's reading, "until LSB(fn) is set". Returns the computed root, or None when the walk
+    refused (a path too short or too long), and how many times the shift loop ran with `fn == 0`.
+    """
+    fn, sn = index, size - 1
+    acc = leaf
+    zero_exits = 0
+    for node in path:
+        if sn == 0:
+            return None, zero_exits
+        if fn & 1 or fn == sn:
+            acc = merkle.node_hash(node, acc)
+            if not fn & 1:
+                while not fn & 1:
+                    if stop_at_zero and fn == 0:
+                        zero_exits += 1
+                        break
+                    fn >>= 1
+                    sn >>= 1
+        else:
+            acc = merkle.node_hash(acc, node)
+        fn >>= 1
+        sn >>= 1
+    return (acc if sn == 0 else None), zero_exits
+
+
+def test_inclusion_even_case_terminates_with_fn_odd(log: LogFixture) -> None:
+    """Erratum 8670 (held, RFC 9162 section 2.1.3.2 step 4.b.ii): every size 1-130, every index.
+
+    Three claims, each over the whole small-tree space and against `ctspy.merkle` as the reference
+    implementation. (1) `HeadStore.verify_inclusion` accepts every path ctspy generates and the root it
+    reaches is the head's. (2) The "or fn is 0" clause of the printed text is unreachable: no walk over a
+    generated path ever leaves the shift loop through `fn == 0`, so the two readings compute the same root
+    on all of them. (3) The even case `fn == sn` with `fn > 0` is exercised (60 or more times), and the
+    corrected loop, which has no `fn == 0` exit and would spin forever on it, terminates on every one, so
+    it ends with `fn` odd: the erratum's point, and why deleting the clause changes nothing. The erratum is held, not
+    verified: this tests the behaviour, not the corrected wording.
+    """
+    private, ring, log_id = log
+    tree = entries(130)
+    even_cases = 0
+    for size in range(1, 131):
+        store = HeadStore()
+        store.accept(head(private, tree, size), ring, origin=ORIGIN, receipt=a_receipt(f"p-{size}"))
+        root = merkle.tree_hash(tree[:size])
+        for index in range(size):
+            path = tuple(merkle.inclusion_path(index, tree[:size]))
+            leaf = merkle.leaf_hash(tree[index])
+            assert store.verify_inclusion(log_id, leaf, index, path) is True, (size, index)
+            printed, zero_exits = _walk_inclusion(index, size, path, leaf, stop_at_zero=True)
+            corrected, _ = _walk_inclusion(index, size, path, leaf, stop_at_zero=False)
+            assert printed == corrected == root, (size, index)
+            assert zero_exits == 0, (
+                f"fn reached 0 inside the shift loop at size {size} index {index}"
+            )
+            if index == size - 1 and index > 0 and index % 2 == 0:
+                even_cases += 1  # fn == sn with fn even and positive: the case the erratum is about
+    assert even_cases >= 60, "the even case must actually be exercised"
+
+
+def test_inclusion_refuses_a_path_of_the_wrong_length_or_for_another_index(log: LogFixture) -> None:
+    """The refusals that make the loop's exit condition matter: short, long and misplaced paths."""
+    private, ring, log_id = log
+    tree = entries(130)
+    for size in (1, 2, 3, 7, 8, 9, 64, 65, 129, 130):
+        store = HeadStore()
+        store.accept(head(private, tree, size), ring, origin=ORIGIN, receipt=a_receipt(f"w-{size}"))
+        for index in range(size):
+            path = tuple(merkle.inclusion_path(index, tree[:size]))
+            leaf = merkle.leaf_hash(tree[index])
+            if path:
+                assert store.verify_inclusion(log_id, leaf, index, path[:-1]) is False
+            assert store.verify_inclusion(log_id, leaf, index, (*path, bytes(32))) is False
+            other = (index + 1) % size
+            if other != index:
+                assert store.verify_inclusion(log_id, leaf, other, path) is False, (size, index)

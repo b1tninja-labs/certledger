@@ -421,3 +421,41 @@ def test_the_basic_constraints_flag_is_read_as_a_structure() -> None:
     assert _basic_constraints_ca(bytes.fromhex("04030101ff")) is None
     assert _basic_constraints_ca(b"") is None
     assert _basic_constraints_ca(bytes.fromhex("3003010101")[:-1]) is None
+
+
+def test_the_strict_failure_is_recorded_by_rule_name() -> None:
+    """`cl.der-finding`: why a certificate is not strict DER is data on the record, not only a boolean.
+
+    Production index 120 of Nimbus2027 has `&` (0x26) in a PrintableString. asn1core's `der_violations` names
+    that `printable-charset` and says where, and the record keeps both. The finding is derived from the stored
+    octets, the certificate is not altered, strict certificates carry no findings, and a certificate no
+    reader can frame has none either (it has `parse_issue`).
+    """
+    entry, log = _ampersand_entry()
+    record = record_from(entry, log["origin"], bytes.fromhex(log["head"]["log_id"]))
+    assert record.der_strict is False
+    assert [finding.rule for finding in record.der_findings] == ["printable-charset"]
+    finding = record.der_findings[0]
+    assert finding.offset is not None
+    assert record.certificate is not None
+    # The offset is where the offending string's content starts (its length octet sits just before it).
+    content = record.certificate[
+        finding.offset : finding.offset + record.certificate[finding.offset - 1]
+    ]
+    assert b"&" in content, "the offset points at the string that carries the ampersand"
+    assert "Table 10" in finding.message
+    # The finding agrees with asn1core called directly: nothing is re-derived or re-encoded here.
+    from asn1core import der_violations
+
+    assert [(v.rule, v.offset) for v in der_violations(record.certificate)] == [
+        (finding.rule, finding.offset)
+    ]
+
+    store = store_from_corpus()
+    for stored in store.entries():
+        if stored.der_strict:
+            assert stored.der_findings == ()
+        else:
+            assert stored.der_findings, "a lenient read always says which rule it bent"
+    for garbage in (b"", b"\x30\x03\x01", bytes(range(40))):
+        assert _record_for_certificate(garbage).der_findings == ()

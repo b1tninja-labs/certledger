@@ -112,6 +112,9 @@ class EntryRecord:
     # certificate, in order. Empty for a strict certificate, and also empty for one no reader could frame
     # (that case has `parse_issue` instead). Never a repair: the certificate stays as the log held it.
     der_findings: tuple[DerFinding, ...] = ()
+    # SHA-256 fingerprints of the issuers a static-CT data tile names (`certledger.tiles`), in chain order. Empty
+    # for an entry read from `get-entries`, whose `chain_count` is the number of certificates it served instead.
+    chain_fingerprints: tuple[bytes, ...] = ()
 
     @classmethod
     def from_bytes(

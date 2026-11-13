@@ -49,6 +49,7 @@ from .states import (
     State,
     assess,
 )
+from .tiles import record_from_tile_leaf
 from .transport import DirectTransport, Resolver, SystemResolver, Transport
 from .walk import Gap, GapState, LogWalk, WalkBudget, WalkReport
 
@@ -105,6 +106,7 @@ __all__ = [
     "build_client_context",
     "capture",
     "pem_to_der",
+    "record_from_tile_leaf",
     "verify_over_stored",
     "verify_sth",
 ]

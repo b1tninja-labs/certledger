@@ -268,3 +268,94 @@ def test_rdata_is_three_octets_then_the_association_data() -> None:
     assert dane.parse_rdata(bytes([3, 1, 0])).data == b""
     with pytest.raises(TlsaFormatError, match="three header octets"):
         dane.parse_rdata(b"\x03\x01")
+
+
+# -- cl.dane-position-zero: which matches may act as a trust anchor ---------------------------------
+
+
+def _ca_certificate(*, ca: bool | None) -> Presented:
+    """A self-signed certificate with basicConstraints cA=`ca`, or with no basicConstraints at all for None."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "pos0.test")])
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(NOW)
+        .not_valid_after(NOW + datetime.timedelta(days=30))
+    )
+    if ca is not None:
+        builder = builder.add_extension(
+            x509.BasicConstraints(ca=ca, path_length=None), critical=True
+        )
+    cert = builder.sign(key, hashes.SHA256())
+    return Presented(
+        cert.public_bytes(serialization.Encoding.DER),
+        key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        ),
+    )
+
+
+def test_usage_2_may_anchor_at_position_zero_because_rfc_7671_lets_a_record_publish_the_server_certificate() -> (
+    None
+):
+    """RFC 7671 section 5.2 paragraph 1: "2 0 0" records that publish the server certificate in full."""
+    leaf = _ca_certificate(ca=None)  # a plain self-signed server certificate, no CA assertion
+    presented = [leaf.der]
+    found = dane.match_chain(
+        [record(USAGE_DANE_TA, SELECTOR_CERT, MATCH_FULL, leaf.der)], presented
+    )
+    result = dane.trust_anchor_matches(found, presented)
+    assert [position for _, position in result.anchors] == [0]
+    assert result.excluded == ()
+
+
+@pytest.mark.parametrize("ca", [None, False])
+def test_usage_0_may_not_anchor_at_a_position_zero_that_is_not_a_ca(ca: bool | None) -> None:
+    """RFC 6698 section 2.1.1: usage 0 is "a CA certificate"; no basicConstraints and cA=FALSE both fail."""
+    leaf = _ca_certificate(ca=ca)
+    presented = [leaf.der]
+    found = dane.match_chain(
+        [record(USAGE_PKIX_TA, SELECTOR_SPKI, MATCH_SHA256, leaf.spki)], presented
+    )
+    assert found.outcome is Outcome.MATCH, (
+        "the record does select the certificate; only its role is refused"
+    )
+    result = dane.trust_anchor_matches(found, presented)
+    assert result.anchors == ()
+    assert [(position, "CA certificate" in why) for _, position, why in result.excluded] == [
+        (0, True)
+    ]
+
+
+def test_usage_0_may_anchor_at_position_zero_when_that_certificate_asserts_ca() -> None:
+    leaf = _ca_certificate(ca=True)
+    presented = [leaf.der]
+    found = dane.match_chain(
+        [record(USAGE_PKIX_TA, SELECTOR_CERT, MATCH_SHA256, leaf.der)], presented
+    )
+    assert [p for _, p in dane.trust_anchor_matches(found, presented).anchors] == [0]
+
+
+def test_matches_deeper_in_the_chain_anchor_and_end_entity_usages_anchor_nothing(
+    chain: tuple[Presented, Presented, Presented],
+) -> None:
+    leaf, mid, root = chain
+    presented = ders((leaf, mid, root))
+    records = [
+        record(USAGE_PKIX_TA, SELECTOR_SPKI, MATCH_SHA256, mid.spki),
+        record(USAGE_DANE_TA, SELECTOR_SPKI, MATCH_SHA256, root.spki),
+        record(USAGE_DANE_EE, SELECTOR_SPKI, MATCH_SHA256, leaf.spki),
+        record(USAGE_PKIX_EE, SELECTOR_SPKI, MATCH_SHA256, leaf.spki),
+    ]
+    found = dane.match_chain(records, presented)
+    assert len(found.matched) == 4
+    result = dane.trust_anchor_matches(found, presented)
+    assert sorted((r.usage, p) for r, p in result.anchors) == [
+        (USAGE_PKIX_TA, 1),
+        (USAGE_DANE_TA, 2),
+    ]
+    assert result.excluded == ()

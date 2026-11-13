@@ -32,9 +32,27 @@ Where each rule comes from, read through rfclib on 2026-11-13:
   keep the Full(0) records and the usable records of the strongest digest the client knows; a key that matches
   only a weaker digest is **not** accepted when a stronger one is published (paragraph 7).
 
-What the RFCs leave to the validator, and this module therefore does not decide: whether a certificate at
-position 0 may serve as a trust anchor for usages 0 and 2 (RFC 6698 section 2.1.1 says "a CA certificate" for
-usage 0 and "a certificate" for usage 2). Positions are reported; the path builder picks.
+Position 0 as a trust anchor (`cl.dane-position-zero`, decided 2026-11-13). `match_chain` still reports every
+position for usages 0 and 2, and `trust_anchor_matches` applies the rule, read from the RFCs and not from a
+validator's habits:
+
+- **usage 2 may select position 0.** RFC 6698 section 2.1.1 calls usage 2 "a certificate", with no CA
+  requirement, and RFC 7671 section 5.2 paragraph 1 contemplates "2 0 0" records "that publish the server
+  certificate in full": the one case in which the TA certificate may be absent from the handshake is a record
+  that *is* the end-entity certificate. A matched position 0 is then a path of one certificate with itself as the
+  anchor; the name checks of section 5.2 paragraph 5 still apply, and they are the path builder's.
+- **usage 0 may select position 0 only if that certificate is a CA.** Section 2.1.1 says usage 0 specifies "a CA
+  certificate ... that MUST be found in any of the PKIX certification paths", and requires "a CA certificate that
+  matches the TLSA record" to be part of a valid path. A leaf that merely has the same bytes as a record is not
+  that; a certificate whose basicConstraints says `cA` TRUE is. No basicConstraints, `cA` FALSE and an unreadable
+  extension all fail the test (`entries.certificate_ca_flag`), and the exclusion is returned with its reason, not
+  dropped. Usage 0 still needs path validation to a *trusted* root, which is not this module's.
+- usages 1 and 3 match the end-entity certificate and anchor nothing.
+
+Neither RFC says this in one sentence; it is the reading the quoted sentences support, and RFC 6698's one erratum
+(3594, rejected) does not touch it. The fallback of RFC 7671 section 5.2.3 paragraph 10 (the topmost chain
+certificate signed by a "2 1 0" key) selects no presented certificate, so it is not a position and is the path
+builder's alone.
 
 Errata: RFC 6698 has one on file (3594, rejected, section 2.1.1); RFC 7671 has none. RFC 6698 is also updated by
 RFC 7218 (descriptive acronyms for the three fields) and RFC 8749 (DLV to Historic, and the DLV resource record
@@ -51,6 +69,7 @@ from dataclasses import dataclass
 
 from asn1core import Asn1Error, subject_public_key_info
 
+from .entries import certificate_ca_flag
 from .errors import CertLedgerError
 
 __all__ = [
@@ -63,6 +82,7 @@ __all__ = [
     "USAGE_DANE_TA",
     "USAGE_PKIX_EE",
     "USAGE_PKIX_TA",
+    "AnchorMatches",
     "ChainMatch",
     "Outcome",
     "TlsaFormatError",
@@ -71,6 +91,7 @@ __all__ = [
     "match_chain",
     "parse_rdata",
     "select",
+    "trust_anchor_matches",
     "unusable_reason",
 ]
 
@@ -252,3 +273,41 @@ def match_chain(
                 matched.append((record, position))
     outcome = Outcome.MATCH if matched else Outcome.NO_MATCH
     return ChainMatch(outcome, tuple(matched), tuple(unusable), tuple(unselectable))
+
+
+@dataclass(frozen=True, slots=True)
+class AnchorMatches:
+    """The (record, position) pairs that may serve as a trust anchor, and those that matched but may not."""
+
+    anchors: tuple[tuple[TlsaRecord, int], ...] = ()
+    excluded: tuple[tuple[TlsaRecord, int, str], ...] = ()
+
+
+def trust_anchor_matches(result: ChainMatch, chain: Sequence[bytes]) -> AnchorMatches:
+    """Apply the position-zero rule (module docstring) to the usage 0 and 2 matches of `result`.
+
+    `chain` must be the sequence `match_chain` was given. Usage 1 and 3 matches are not anchors and appear in
+    neither list. Eligibility is a necessary condition for acting as a trust anchor, not a verdict: path
+    validation, and for usage 0 a trusted root, remain the path builder's.
+    """
+    anchors: list[tuple[TlsaRecord, int]] = []
+    excluded: list[tuple[TlsaRecord, int, str]] = []
+    for record, position in result.matched:
+        if record.usage not in (USAGE_PKIX_TA, USAGE_DANE_TA):
+            continue
+        if (
+            record.usage == USAGE_PKIX_TA
+            and position == 0
+            and certificate_ca_flag(chain[0]) is not True
+        ):
+            excluded.append(
+                (
+                    record,
+                    position,
+                    "usage 0 names a CA certificate (RFC 6698 section 2.1.1) and the end-entity "
+                    "certificate does not assert cA",
+                )
+            )
+            continue
+        anchors.append((record, position))
+    return AnchorMatches(tuple(anchors), tuple(excluded))

@@ -53,7 +53,14 @@ from ctspy.errors import CtspyError
 from .errors import CertLedgerError
 from .receipt import Receipt
 
-__all__ = ["DerFinding", "EntryConflict", "EntryRecord", "EntryStats", "EntryStore"]
+__all__ = [
+    "DerFinding",
+    "EntryConflict",
+    "EntryRecord",
+    "EntryStats",
+    "EntryStore",
+    "certificate_ca_flag",
+]
 
 BASIC_CONSTRAINTS_OID = (2, 5, 29, 19)
 SCT_LIST_OID = (1, 3, 6, 1, 4, 1, 11129, 2, 4, 2)
@@ -348,6 +355,15 @@ def _certificate_facts(
         elif extension.oid == SCT_LIST_OID:
             has_sct = True
     return hashlib.sha256(parsed.subject_public_key_info).digest(), ca, has_sct, None, strict
+
+
+def certificate_ca_flag(certificate: bytes) -> bool | None:
+    """The basicConstraints `cA` of one certificate, as `EntryRecord.ca` reads it: True, False, or None.
+
+    None means no basicConstraints, an unreadable one, or a certificate no reader can frame; the three are
+    deliberately one answer here, because a caller asking "is this certainly a CA" must treat all of them as no.
+    """
+    return _certificate_facts(certificate)[1]
 
 
 @dataclass(frozen=True, slots=True)

@@ -159,3 +159,35 @@ def test_the_production_corpus_is_still_not_a_claim_about_any_host() -> None:
     assert row["grade"] == "not-walked"
     assert row["coverage"]["logs"], "the store holds entries, so coverage must list their logs"
     assert all(item["walked"] is False for item in row["coverage"]["logs"])
+
+
+def test_issuer_rows_say_whether_the_log_signed_the_issuer() -> None:
+    """`cl.host-evidence-issuer-label`: only a precert leaf signs `issuer_key_hash` (RFC6962§3.2¶8).
+
+    An x509 entry's issuer is `chain[0]`'s SPKI hash from `extra_data`, unsigned (RFC 6962 section 4.6), and
+    schema `/2` labels it so. The corpus holds both kinds.
+    """
+    assert SCHEMA == "certledger.host-evidence/2"
+    store = EntryStore()
+    for log in CORPUS["logs"]:
+        log_id = bytes.fromhex(log["head"]["log_id"])
+        for entry in log["entries"]:
+            store.add(record_from(entry, log["origin"], log_id))
+    index = NameIndex(store)
+    seen: dict[str, bool] = {}
+    for name in index.names():
+        if name.startswith("*."):
+            continue
+        for row in evidence(name, index, store, {}).row["answer"]["exact"]["issuers"]:
+            if "issuer_key_hash" in row:
+                assert row["authenticated"] is True
+                seen["signed"] = True
+            elif "chain_asserted_issuer_spki_sha256" in row:
+                assert row["authenticated"] is False
+                seen["chain"] = True
+            else:
+                assert row["issuer_unknown"] is True
+                assert row["authenticated"] is False
+        if len(seen) == 2:
+            break
+    assert seen == {"signed": True, "chain": True}

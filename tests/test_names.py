@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 
 import pytest
+from _support import a_receipt
 from test_entries import CORPUS, record_from
 
 from certledger import EntryStore
@@ -162,3 +163,44 @@ def test_one_certificate_in_two_logs_is_one_name_hit() -> None:
 def test_malformed_reference_names_never_match(name: str) -> None:
     assert not presented_matches("*.example", name)
     assert not presented_matches(name, "a.example")
+
+
+def test_a_u_label_host_is_queried_as_its_a_label() -> None:
+    """`cl.names-ulabel`, RFC9525§6.3¶3: a reference name's U-labels are converted to A-labels before comparing.
+
+    The certificate presents the A-label (a dNSName is IA5String); the host is asked for in Unicode, in upper
+    case and with a trailing dot, and finds it. A label that only looks like an A-label (`xn--zz`) is not a
+    valid one and is not queried.
+    """
+    from test_entries import _x509_leaf
+
+    from certledger.entries import EntryRecord
+    from certledger.hostevidence import evidence, normalise_host
+    from certledger.names import reference_name
+
+    store = EntryStore()
+    record = store.add(
+        EntryRecord.from_bytes(
+            log_id=b"\x07" * 32,
+            index=0,
+            leaf_input=_x509_leaf(certificate(san_value=san(b"xn--bcher-kva.example"))),
+            extra_data=(0).to_bytes(3, "big"),
+            receipt=a_receipt(),
+        )
+    )
+    index = NameIndex(store)
+    assert reference_name("bücher.example") == "xn--bcher-kva.example"
+    assert reference_name("BÜCHER.Example") == "xn--bcher-kva.example"
+    assert reference_name("xn--zz.example") is None
+    assert (
+        reference_name(chr(0xFF41) + ".example") is None
+    )  # FULLWIDTH LATIN SMALL LETTER A is DISALLOWED
+    assert list(index.by_name("bücher.example")) == [record.identity]
+    assert presented_matches("xn--bcher-kva.example", "Bücher.example")
+    assert presented_matches("*.example", "bücher.example")
+
+    assert normalise_host("Bücher.example.") == ("xn--bcher-kva.example", None)
+    assert normalise_host("xn--zz.example") == (None, "not an IDNA 2008 name")
+    row = evidence("bücher.example", index, store, {}).row
+    assert row["query"]["exact"] == "xn--bcher-kva.example"
+    assert row["answer"]["exact"]["certificate_count"] == 1

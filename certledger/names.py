@@ -8,8 +8,17 @@ the two would answer "this certificate covers that host" for certificates whose 
 A name is indexed only if it is ASCII, built of non-empty labels, within the DNS length limits and, where it
 has a `*`, has exactly one and it is the whole left-most label (RFC 9525 section 6.3). Anything else is kept
 in `invalid` rather than dropped or "fixed", because a certificate presenting `f*.example.org` is a finding
-about the CA and silently discarding it would hide the finding. U-labels are not converted to A-labels here:
-a raw UTF-8 dNSName is not valid IA5String content, so it is recorded invalid.
+about the CA and silently discarding it would hide the finding. A *presented* U-label is not converted: a raw
+UTF-8 dNSName is not valid IA5String content, so it is recorded invalid.
+
+A *reference* name - the host someone asks about - is different (`cl.names-ulabel`). RFC9525§6.3¶3: when it
+is an internationalized domain name "the client MUST convert any U-labels ... to A-labels before checking the
+domain name or comparing it with others". `reference_name` does that through `pkix.identity.
+reference_identifier` (IDNA 2008 via idnawire), which also refuses an `xn--` label that is not a valid
+A-label, so `bücher.example` is queried as `xn--bcher-kva.example` and `xn--zz.example` is not queried at all.
+
+For a precert entry the names are the leaf's (`EntryRecord.signed_certificate`, trust model I2): the stored
+precertificate is unsigned, and a name only it carries is never indexed (`cl.precert-signed-facts`).
 
 Limits are constants, not parameters, so that a hostile certificate cannot choose its own budget.
 """
@@ -20,7 +29,9 @@ import string
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from asn1core import Asn1Error, Node, TagClass, decode, subject
+from asn1core import Asn1Error, Certificate, Node, TagClass, decode
+from pkix.errors import InvalidReferenceIdentifier
+from pkix.identity import reference_identifier
 
 from .entries import EntryRecord, EntryStore, _parse_lenient
 
@@ -30,6 +41,7 @@ __all__ = [
     "NameSet",
     "dns_names",
     "presented_matches",
+    "reference_name",
     "wildcard_parents",
 ]
 
@@ -60,6 +72,31 @@ def _valid_reference(name: str) -> bool:
     return all(
         0 < len(label) <= MAX_LABEL_OCTETS and set(label) <= _LABEL_ALPHABET for label in labels
     )
+
+
+def _is_idn(name: str) -> bool:
+    return not name.isascii() or any(label.startswith("xn--") for label in name.split("."))
+
+
+def reference_name(host: str) -> str | None:
+    """The name to query for `host`, with U-labels converted to A-labels (RFC9525§6.3¶3), or None if invalid.
+
+    Case is folded first: IDNA 2008 disallows upper-case code points, and RFC9525§6.3¶2 and ¶3 compare as
+    case-insensitive ASCII anyway. A name that is all ASCII with no `xn--` label takes the existing check
+    unchanged (which admits `_`, seen in logged names). Any other name goes through
+    `pkix.identity.reference_identifier`, which converts U-labels and validates A-labels; an IP address or a
+    name it refuses is None.
+    """
+    folded = host.lower()
+    if not _is_idn(folded):
+        return folded if _valid_reference(folded) else None
+    try:
+        identifier = reference_identifier(folded)
+    except InvalidReferenceIdentifier:
+        return None
+    if identifier.kind != "DNS-ID" or not _valid_reference(identifier.value):
+        return None
+    return identifier.value
 
 
 def _valid_presented(name: str) -> bool:
@@ -105,9 +142,14 @@ def _is_dns_name(node: Node) -> bool:
 def dns_names(certificate: bytes) -> NameSet:
     """Names a certificate presents. Never raises: an unreadable certificate has no names and says so."""
     parsed, _, _ = _parse_lenient(certificate)
+    return names_of(parsed)
+
+
+def names_of(parsed: Certificate | None) -> NameSet:
+    """Names a parsed certificate presents; `EntryRecord.signed_certificate()` is what the index passes."""
     if parsed is None:
         return NameSet(dns=(), invalid=(), has_san=False, cn=())
-    cn = _subject_common_names(certificate)
+    cn = parsed.subject.values("2.5.4.3")
     san = next((ext for ext in parsed.extensions if ext.oid == SAN_OID), None)
     if san is None:
         return NameSet(dns=(), invalid=(), has_san=False, cn=cn)
@@ -126,13 +168,6 @@ def dns_names(certificate: bytes) -> NameSet:
     return NameSet(dns=tuple(good), invalid=tuple(bad), has_san=True, cn=cn, truncated=truncated)
 
 
-def _subject_common_names(certificate: bytes) -> tuple[str, ...]:
-    try:
-        return subject(certificate, der=False).values("2.5.4.3")
-    except Asn1Error:
-        return ()
-
-
 def wildcard_parents(host: str) -> tuple[str, ...]:
     """The wildcard presented names that would cover `host`: exactly one, since `*` is exactly one label."""
     _, _, rest = host.lower().partition(".")
@@ -141,9 +176,11 @@ def wildcard_parents(host: str) -> tuple[str, ...]:
 
 def presented_matches(presented: str, reference: str) -> bool:
     """RFC 9525 section 6.3 matching of one presented name against one reference name."""
-    presented, reference = presented.lower(), reference.lower()
-    if not _valid_presented(presented) or not _valid_reference(reference):
+    presented = presented.lower()
+    converted = reference_name(reference)
+    if not _valid_presented(presented) or converted is None:
         return False
+    reference = converted
     if not presented.startswith("*."):
         return presented == reference
     head, _, tail = reference.partition(".")
@@ -157,23 +194,31 @@ class NameIndex:
         self._exact: dict[str, dict[bytes, list[EntryRecord]]] = {}
         self.cn_only = 0
         for record in store.entries():
-            if record.certificate is None:
-                continue
-            names = dns_names(record.certificate)
+            names = names_of(record.signed_certificate())
             if not names.has_san and names.cn:
                 self.cn_only += 1
             for name in names.dns:
                 self._exact.setdefault(name, {}).setdefault(record.identity, []).append(record)
 
     def by_name(self, name: str) -> dict[bytes, tuple[EntryRecord, ...]]:
-        """Identity to every entry that carries it, for certificates whose SAN lists exactly `name`."""
-        return {key: tuple(rows) for key, rows in self._exact.get(name.lower(), {}).items()}
+        """Identity to every entry that carries it, for certificates whose SAN lists exactly `name`.
+
+        `name` is converted as a reference name first (RFC9525§6.3¶3), so a U-label host finds its A-label.
+        A wildcard presented name (`*.example`) is looked up as written.
+        """
+        key = name.lower() if name.startswith("*.") else reference_name(name)
+        if key is None:
+            return {}
+        return {identity: tuple(rows) for identity, rows in self._exact.get(key, {}).items()}
 
     def covering(self, host: str) -> tuple[dict[bytes, tuple[EntryRecord, ...]], ...]:
         """(exact hits, wildcard hits) for a host. Wildcard hits are labelled by being in the second map."""
-        exact = self.by_name(host)
+        reference = reference_name(host)
+        if reference is None:
+            return ({}, {})
+        exact = self.by_name(reference)
         wild: dict[bytes, tuple[EntryRecord, ...]] = {}
-        for parent in wildcard_parents(host):
+        for parent in wildcard_parents(reference):
             wild.update(self.by_name(parent))
         return (exact, wild)
 

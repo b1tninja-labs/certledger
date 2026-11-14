@@ -28,6 +28,13 @@ TBSCertificate from the precertificate it was issued from, by exactly the extens
 paragraph 9 names as the reconstructible difference. Both are recorded - `identity` keeps them apart and
 `has_sct_extension` says which is which - so the number of certificates that such a normalisation would
 merge stays a measured quantity rather than a silent decision.
+
+`cl.precert-signed-facts` (trust model I2): for a precert entry the subject SPKI, the cA flag, the SCT
+extension, the names and the validity window are read from the leaf's `tbs_certificate` - the TBSCertificate
+the tree hashes and the log signed (RFC6962§3.2¶5 and ¶9; RFC9162§3.2¶3 for version 2) - and never from the
+precertificate in `extra_data`, which RFC 6962 section 4.6 leaves unsigned. That precertificate is kept in
+`certificate` as raw bytes, and `precert_binding` (`cl.precert-binding`, `certledger.precert`) says whether it
+is the document the log signed. `signed_certificate()` is the one door to the signed facts.
 """
 
 from __future__ import annotations
@@ -51,6 +58,7 @@ from ctspy import merkle
 from ctspy.errors import CtspyError
 
 from .errors import CertLedgerError
+from .precert import PrecertBinding, bind_precertificate, certificate_from_tbs
 from .receipt import Receipt
 
 __all__ = [
@@ -115,6 +123,25 @@ class EntryRecord:
     # SHA-256 fingerprints of the issuers a static-CT data tile names (`certledger.tiles`), in chain order. Empty
     # for an entry read from `get-entries`, whose `chain_count` is the number of certificates it served instead.
     chain_fingerprints: tuple[bytes, ...] = ()
+    # Precert entries only: whether `certificate`, the unsigned precertificate from `extra_data`, is the document
+    # whose TBSCertificate the leaf carries (RFC6962§3.2¶9). None for x509 and opaque entries. A mismatch is a
+    # finding kept here; no fact on this record is read from the stored precertificate either way.
+    precert_binding: PrecertBinding | None = None
+
+    def signed_certificate(self) -> Certificate | None:
+        """The parsed certificate whose fields the log signed, or None when there is none to read.
+
+        x509: the certificate inside the leaf. precert: the leaf's `tbs_certificate`, framed by
+        `precert.certificate_from_tbs` so asn1core can read it; only its TBS fields are meaningful (its `raw`
+        and signature are placeholders). Never the stored precertificate (trust model I2). Opaque: None.
+        """
+        if self.entry_type == "x509":
+            return None if self.certificate is None else _parse_lenient(self.certificate)[0]
+        if self.entry_type != "precert":
+            return None
+        tbs = _leaf_tbs(self.leaf)
+        framed = None if tbs is None else certificate_from_tbs(tbs)
+        return None if framed is None else _parse_lenient(framed)[0]
 
     @classmethod
     def from_bytes(
@@ -162,9 +189,14 @@ class EntryRecord:
         signed = leaf.entry.entry
         tbs: bytes
         issuer: bytes | None
+        binding: PrecertBinding | None = None
         if isinstance(signed, ctentry.PrecertEntry):
             entry_type, tbs = "precert", signed.tbs_certificate
             issuer, issuer_authenticated = signed.issuer_key_hash, True
+            binding = bind_precertificate(stored.certificate, tbs, stored.chain)
+            # The facts are the leaf's own (I2). The framing exists only so asn1core reads a bare TBS.
+            framed = certificate_from_tbs(tbs)
+            facts_from = framed if framed is not None else b""
         else:
             entry_type = "x509"
             issuer, issuer_authenticated = _issuer_from_chain(stored.chain), False
@@ -184,7 +216,11 @@ class EntryRecord:
                     receipt=receipt,
                 )
             tbs = split.tbs_certificate
-        subject, ca, has_sct, parse_issue, der_strict = _certificate_facts(stored.certificate)
+            facts_from = stored.certificate
+        subject, ca, has_sct, parse_issue, der_strict = _certificate_facts(facts_from)
+        if binding is not None:
+            # `der_strict` and `der_findings` describe the stored bytes in `certificate`, as for x509 entries.
+            der_strict = _parse_lenient(stored.certificate)[1]
         findings = () if der_strict else _der_findings(stored.certificate)
         return cls(
             log_id=log_id,
@@ -205,6 +241,7 @@ class EntryRecord:
             receipt=receipt,
             der_strict=der_strict,
             der_findings=findings,
+            precert_binding=binding,
         )
 
     @classmethod
@@ -247,6 +284,15 @@ class EntryRecord:
             f"issuer={(self.issuer or b'none').hex()[:12]} ca={self.ca} chain={self.chain_count}"
             + (f" issue={self.parse_issue}" if self.parse_issue else "")
         )
+
+
+def _leaf_tbs(leaf_input: bytes) -> bytes | None:
+    """The `tbs_certificate` a precert leaf signs, or None if the leaf is not a readable precert leaf."""
+    try:
+        signed = ctentry.MerkleTreeLeaf.parse(leaf_input).entry.entry
+    except CtspyError:
+        return None
+    return signed.tbs_certificate if isinstance(signed, ctentry.PrecertEntry) else None
 
 
 def _issuer_from_chain(chain: tuple[bytes, ...]) -> bytes | None:

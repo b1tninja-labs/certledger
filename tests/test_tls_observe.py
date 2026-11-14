@@ -19,6 +19,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -314,54 +315,203 @@ def test_the_embedded_sct_list_of_the_leaf_is_listed_by_log_id(tmp_path: Path) -
     assert result.embedded_sct_log_ids == (log_id.hex(),)
 
 
-def test_validate_refuses_a_captured_row_without_its_raw_bytes_and_every_other_malformed_shape() -> (
-    None
-):
-    good: dict[str, Any] = {
+def test_the_six_statuses_are_pinned_in_order() -> None:
+    """The contract trustatlas reads: five statuses its roadmap names, and `limit`, ratified as the sixth.
+
+    PORTFOLIO.md section 9 item 15 ("Transparency and endpoints, round 2") records the artifact name
+    `certledger.host-chain/1` as ratified with the sixth status `limit`. Adding, removing or renaming a status is
+    a schema change: it needs a `/2`, not an edit here.
+    """
+    assert endpoint.SCHEMA == "certledger.host-chain/1"
+    assert endpoint.STATUSES == ("captured", "refused", "timeout", "no_tls", "skipped", "limit")
+
+
+def _captured_row() -> dict[str, Any]:
+    """A well-formed captured row over a real certificate, so its SPKI digest is recomputable."""
+    _, ca = make_ca()
+    der = ca.public_bytes(serialization.Encoding.DER)
+    return {
         "host": "h.test",
         "port": 443,
         "status": "captured",
         "peer_asserted": True,
         "tls_verified": False,
+        "path_id": "tls-observe",
+        "vantage": "local/test",
+        "started_utc": NOW,
+        "duration_ms": 12,
+        "peer_address": "127.0.0.1",
+        "tls_version": "TLSv1.3",
+        "chain_length": 1,
+        "embedded_sct_log_ids": [],
         "certificates": [
             {
                 "position": 0,
-                "der_b64": base64.b64encode(b"abc").decode(),
-                "sha256": hashlib.sha256(b"abc").hexdigest(),
-                "spki_sha256": None,
+                "der_b64": base64.b64encode(der).decode(),
+                "sha256": hashlib.sha256(der).hexdigest(),
+                "spki_sha256": spki_sha256(der),
             }
         ],
     }
 
-    def wrap(row: dict[str, Any]) -> dict[str, Any]:
-        return {"schema": endpoint.SCHEMA, "rows": [row]}
 
-    assert endpoint.validate(wrap(good)) == []
-    assert endpoint.validate({"schema": "other/1", "rows": []})
-    assert endpoint.validate({"schema": endpoint.SCHEMA, "rows": "nope"})
-    assert any(
-        "without retained" in p for p in endpoint.validate(wrap({**good, "certificates": []}))
-    )
-    assert any(
-        "sha256 does not match" in p
-        for p in endpoint.validate(
-            wrap({**good, "certificates": [{**good["certificates"][0], "sha256": "0" * 64}]})
+def _refused_row() -> dict[str, Any]:
+    return {
+        "host": "closed.test",
+        "port": 443,
+        "status": "refused",
+        "peer_asserted": True,
+        "tls_verified": False,
+        "path_id": "tls-observe",
+        "vantage": "local/test",
+        "started_utc": NOW,
+        "duration_ms": 3,
+        "detail": "ConnectionRefusedError: [Errno 111] Connection refused",
+    }
+
+
+def _wrap(*rows: Any) -> dict[str, Any]:
+    return {"schema": endpoint.SCHEMA, "limits": list(endpoint.LIMITS), "rows": list(rows)}
+
+
+def _with_certificate(row: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    return {**row, "certificates": [{**row["certificates"][0], **changes}]}
+
+
+def _without(row: dict[str, Any], key: str) -> dict[str, Any]:
+    return {name: value for name, value in row.items() if name != key}
+
+
+GARBAGE = base64.b64encode(b"abc").decode()
+
+# (id, a function of `x` - a well-formed captured row `x.c` and a well-formed refused row `x.r` - returning a
+# document, the fragment one of the problems must contain). Each is a way a hostile or broken producer could mislead the join.
+HOSTILE: list[tuple[str, Any, str]] = [
+    ("not-a-mapping", lambda x: [x.c], "not an object"),
+    ("wrong-schema", lambda x: {**_wrap(x.c), "schema": "host-chain/1"}, "not 'certledger"),
+    ("rows-not-a-list", lambda x: {**_wrap(x.c), "rows": "nope"}, "rows is not a list"),
+    ("no-limits", lambda x: _without(_wrap(x.c), "limits"), "limits"),
+    ("unknown-doc-key", lambda x: {**_wrap(x.c), "trusted": True}, "unknown document key"),
+    ("row-not-object", lambda x: _wrap(x.c["host"]), "not an object"),
+    ("unknown-status", lambda x: _wrap({**x.c, "status": "trusted"}), "not one of"),
+    ("unhashable-status", lambda x: _wrap({**x.c, "status": ["captured"]}), "not one of"),
+    ("verified-claim", lambda x: _wrap({**x.c, "tls_verified": True}), "peer_asserted"),
+    ("unknown-row-key", lambda x: _wrap({**x.c, "trusted": True}), "unknown key 'trusted'"),
+    ("host-not-str", lambda x: _wrap({**x.c, "host": 7}), "host is not a string"),
+    ("empty-host-dialled", lambda x: _wrap({**x.r, "host": ""}), "host is not a string"),
+    ("port-bool", lambda x: _wrap({**x.c, "port": True}), "port True"),
+    ("port-range", lambda x: _wrap({**x.c, "port": 70000}), "port 70000"),
+    ("no-path", lambda x: _wrap(_without(x.c, "path_id")), "receipt field path_id"),
+    ("no-vantage", lambda x: _wrap({**x.c, "vantage": ""}), "receipt field vantage"),
+    ("bad-time", lambda x: _wrap({**x.c, "started_utc": "2026-13-40T00:00:00Z"}), "started_utc"),
+    ("local-time", lambda x: _wrap({**x.c, "started_utc": "2026-11-13T00:00:00"}), "started_utc"),
+    ("negative-duration", lambda x: _wrap({**x.c, "duration_ms": -1}), "duration_ms"),
+    ("captured-no-bytes", lambda x: _wrap({**x.c, "certificates": []}), "without retained"),
+    ("captured-cert-dict", lambda x: _wrap({**x.c, "certificates": {"0": 1}}), "not a list"),
+    (
+        "digest-mismatch",
+        lambda x: _wrap(_with_certificate(x.c, sha256="0" * 64)),
+        "sha256 does not match",
+    ),
+    (
+        "spki-forged",
+        lambda x: _wrap(_with_certificate(x.c, spki_sha256="0" * 64)),
+        "spki_sha256",
+    ),
+    (
+        "spki-on-unframed-bytes",
+        lambda x: _wrap(
+            _with_certificate(
+                x.c,
+                der_b64=GARBAGE,
+                sha256=hashlib.sha256(b"abc").hexdigest(),
+                spki_sha256="0" * 64,
+            )
+        ),
+        "spki_sha256",
+    ),
+    ("empty-bytes", lambda x: _wrap(_with_certificate(x.c, der_b64="")), "no raw bytes"),
+    ("not-base64", lambda x: _wrap(_with_certificate(x.c, der_b64="!!!!")), "not base64"),
+    ("der-not-str", lambda x: _wrap(_with_certificate(x.c, der_b64=123)), "der_b64"),
+    (
+        "der-oversize",
+        lambda x: _wrap(_with_certificate(x.c, der_b64="A" * (endpoint._MAX_B64 + 4))),
+        "size limit",
+    ),
+    ("position-gap", lambda x: _wrap(_with_certificate(x.c, position=1)), "out of order"),
+    ("position-bool", lambda x: _wrap(_with_certificate(x.c, position=False)), "out of order"),
+    ("cert-extra-key", lambda x: _wrap(_with_certificate(x.c, trusted=True)), "unknown keys"),
+    ("length-lies", lambda x: _wrap({**x.c, "chain_length": 2}), "chain_length 2"),
+    ("captured-no-peer", lambda x: _wrap(_without(x.c, "peer_address")), "peer_address"),
+    ("sct-not-hex", lambda x: _wrap({**x.c, "embedded_sct_log_ids": ["zz"]}), "log IDs"),
+    (
+        "too-many-certificates",
+        lambda x: _wrap(
+            {
+                **x.c,
+                "certificates": x.c["certificates"] * (endpoint.MAX_CERTIFICATES + 1),
+                "chain_length": endpoint.MAX_CERTIFICATES + 1,
+            }
+        ),
+        "at most",
+    ),
+    (
+        "refused-with-bytes",
+        lambda x: _wrap({**x.r, "certificates": x.c["certificates"]}),
+        "not captured",
+    ),
+    ("refused-no-reason", lambda x: _wrap(_without(x.r, "detail")), "must say why"),
+    ("refused-with-length", lambda x: _wrap({**x.r, "chain_length": 2}), "no chain to count"),
+    ("limit-no-length", lambda x: _wrap({**x.r, "status": "limit"}), "limit row must carry"),
+    (
+        "skipped-dialled",
+        lambda x: _wrap({**x.r, "status": "skipped", "peer_address": "127.0.0.1"}),
+        "never dialled",
+    ),
+    ("tls-version-empty", lambda x: _wrap({**x.c, "tls_version": ""}), "tls_version is present"),
+    ("length-zero", lambda x: _wrap({**x.r, "status": "limit", "chain_length": 0}), "positive"),
+    (
+        "refused-with-scts",
+        lambda x: _wrap({**x.r, "embedded_sct_log_ids": []}),
+        "embedded_sct_log_ids but is not captured",
+    ),
+    ("duplicate-host", lambda x: _wrap(x.c, {**x.r, "host": "H.test."}), "one handshake per host"),
+]
+
+
+def test_validate_accepts_well_formed_rows_of_every_status() -> None:
+    captured, refused = _captured_row(), _refused_row()
+    others = [
+        {**refused, "host": f"{status}.test", "status": status}
+        for status in ("refused", "timeout", "no_tls")
+    ]
+    skipped = {**refused, "host": "", "status": "skipped", "detail": "not queried: empty"}
+    limit = {**refused, "host": "big.test", "status": "limit", "chain_length": 40}
+    assert endpoint.validate(_wrap(captured, *others, skipped, limit)) == []
+
+
+@pytest.mark.parametrize(("case", "build", "fragment"), HOSTILE, ids=[item[0] for item in HOSTILE])
+def test_validate_refuses_each_hostile_or_malformed_shape_without_raising(
+    case: str, build: Any, fragment: str
+) -> None:
+    """A captured row without its raw bytes is the case trustatlas named; every other shape is refused too."""
+    problems = endpoint.validate(build(SimpleNamespace(c=_captured_row(), r=_refused_row())))
+    assert any(fragment in problem for problem in problems), (case, problems)
+
+
+def test_observe_refuses_a_port_no_row_could_carry() -> None:
+    with pytest.raises(endpoint.ObservationError, match="port"):
+        endpoint.observe(
+            "host.test", port=0, resolver=loopback, transport=DirectTransport(), vantage=VANTAGE
         )
-    )
-    assert any(
-        "no raw bytes" in p
-        for p in endpoint.validate(
-            wrap({**good, "certificates": [{**good["certificates"][0], "der_b64": ""}]})
-        )
-    )
-    assert any("not one of" in p for p in endpoint.validate(wrap({**good, "status": "trusted"})))
-    assert any(
-        "peer_asserted" in p for p in endpoint.validate(wrap({**good, "tls_verified": True}))
-    )
-    assert any("not captured" in p for p in endpoint.validate(wrap({**good, "status": "refused"})))
-    assert any(
-        "out of order" in p
-        for p in endpoint.validate(
-            wrap({**good, "certificates": [{**good["certificates"][0], "position": 1}]})
-        )
-    )
+
+
+def test_the_example_in_the_schema_document_validates_and_lists_every_status() -> None:
+    """`docs/host-chain-1.md` is the schema in prose; its example must stay a document `validate` accepts."""
+    text = (Path(__file__).parent.parent / "docs" / "host-chain-1.md").read_text(encoding="utf-8")
+    example = text.split("```json\n", 1)[1].split("\n```", 1)[0]
+    doc = json.loads(example)
+    assert endpoint.validate(doc) == []
+    assert {row["status"] for row in doc["rows"]} >= {"captured", "refused", "limit"}
+    for status in endpoint.STATUSES:
+        assert f"| `{status}` |" in text, status

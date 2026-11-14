@@ -49,6 +49,7 @@ import base64
 import datetime
 import hashlib
 import json
+import re
 import socket
 import ssl
 import time
@@ -169,12 +170,16 @@ def _stamp(moment: datetime.datetime) -> str:
     return moment.astimezone(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _present(position: int, der: bytes) -> PresentedCertificate:
+def _spki_or_none(der: bytes) -> str | None:
+    """The SPKI SHA-256 of `der`, or None when asn1core cannot frame it (the raw bytes are still retained)."""
     try:
-        spki: str | None = spki_sha256(der)
+        return spki_sha256(der)
     except Asn1Error:
-        spki = None  # not framed: the raw bytes are still retained, and the join reports it unread
-    return PresentedCertificate(position, der, hashlib.sha256(der).hexdigest(), spki)
+        return None  # not framed: the join reports the certificate unread
+
+
+def _present(position: int, der: bytes) -> PresentedCertificate:
+    return PresentedCertificate(position, der, hashlib.sha256(der).hexdigest(), _spki_or_none(der))
 
 
 def _embedded_scts(leaf: bytes) -> tuple[str, ...] | None:
@@ -222,6 +227,8 @@ def observe(
     """
     if timeout <= 0:
         raise ObservationError("timeout must be positive")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ObservationError(f"port {port!r} is not an integer 1-65535")
     started = clock()
     begun = time.monotonic()
     label = vantage.label()
@@ -388,54 +395,213 @@ def render(doc: Mapping[str, Any]) -> str:
     return json.dumps(doc, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
 
 
-def validate(doc: Mapping[str, Any]) -> list[str]:
+def validate(doc: Any) -> list[str]:
     """Every way `doc` is not a well-formed `certledger.host-chain/1`; an empty list means it is.
 
     This is the check a consumer runs before it believes a row, and the one that refuses a `captured` row
-    without raw bytes: a join over a digest it cannot recompute is a join over a claim.
+    without raw bytes: a join over a digest it cannot recompute is a join over a claim. So every digest a row
+    states is recomputed from the retained bytes, the SPKI digest included, because that is the key trustatlas
+    joins on. The document is treated as hostile input: no shape of it raises, and an unknown key is refused
+    rather than ignored, so a field such as `trusted` cannot ride along unread. `docs/host-chain-1.md` is the
+    schema in prose; `tests/test_tls_observe.py` pins each refusal.
     """
-    problems: list[str] = []
+    if not isinstance(doc, Mapping):
+        return [f"document is {type(doc).__name__}, not an object"]
     if doc.get("schema") != SCHEMA:
-        problems.append(f"schema is {doc.get('schema')!r}, not {SCHEMA!r}")
-        return problems
+        return [f"schema is {doc.get('schema')!r}, not {SCHEMA!r}"]
+    problems = [
+        f"unknown document key {key!r}" for key in sorted(map(str, doc)) if key not in _DOC_KEYS
+    ]
+    limits = doc.get("limits")
+    if (
+        not isinstance(limits, list)
+        or not limits
+        or not all(isinstance(item, str) for item in limits)
+    ):
+        problems.append("limits is not a non-empty list of strings")
     rows = doc.get("rows")
     if not isinstance(rows, list):
         return [*problems, "rows is not a list"]
+    seen: dict[tuple[str, int], int] = {}
     for index, row in enumerate(rows):
-        where = f"row {index} ({row.get('host') if isinstance(row, dict) else '?'})"
         if not isinstance(row, dict):
-            problems.append(f"{where}: not an object")
+            problems.append(f"row {index} (?): not an object")
             continue
-        if row.get("status") not in STATUSES:
-            problems.append(f"{where}: status {row.get('status')!r} is not one of {STATUSES}")
-        if row.get("peer_asserted") is not True or row.get("tls_verified") is not False:
-            problems.append(f"{where}: must say peer_asserted true and tls_verified false")
-        certificates = row.get("certificates")
-        if row.get("status") == "captured":
-            if not certificates:
-                problems.append(f"{where}: captured without retained certificates")
-                continue
-            problems.extend(_check_certificates(where, certificates))
-        elif certificates:
-            problems.append(f"{where}: carries certificates but is not captured")
+        where = f"row {index} ({row.get('host')!r})"
+        problems.extend(_check_row(where, row))
+        host, port = row.get("host"), row.get("port")
+        if isinstance(host, str) and _is_port(port):
+            key = (host.strip().lower().removesuffix("."), cast(int, port))
+            if key in seen:
+                problems.append(
+                    f"{where}: second row for {key} (row {seen[key]}): one handshake per host per run"
+                )
+            else:
+                seen[key] = index
     return problems
 
 
-def _check_certificates(where: str, certificates: Any) -> list[str]:
+_DOC_KEYS = frozenset({"schema", "limits", "rows"})
+_ROW_KEYS = frozenset(
+    {
+        "host",
+        "port",
+        "status",
+        "peer_asserted",
+        "tls_verified",
+        "path_id",
+        "vantage",
+        "started_utc",
+        "duration_ms",
+        "detail",
+        "peer_address",
+        "tls_version",
+        "chain_length",
+        "certificates",
+        "embedded_sct_log_ids",
+    }
+)
+_CERTIFICATE_KEYS = frozenset({"position", "der_b64", "sha256", "spki_sha256"})
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
+# The base64 length of MAX_CERTIFICATE_BYTES octets; a longer string is refused before it is decoded.
+_MAX_B64 = 4 * ((MAX_CERTIFICATE_BYTES + 2) // 3)
+
+
+def _is_port(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535
+
+
+def _is_text(value: object) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def _parses(stamp: str) -> bool:
+    try:
+        datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return False
+    return True
+
+
+def _check_row(where: str, row: dict[str, Any]) -> list[str]:
+    problems = [
+        f"{where}: unknown key {key!r}" for key in sorted(map(str, row)) if key not in _ROW_KEYS
+    ]
+    status = row.get("status")
+    if not isinstance(status, str) or status not in STATUSES:
+        problems.append(f"{where}: status {status!r} is not one of {STATUSES}")
+        status = None
+    if row.get("peer_asserted") is not True or row.get("tls_verified") is not False:
+        problems.append(f"{where}: must say peer_asserted true and tls_verified false")
+    host = row.get("host")
+    if not isinstance(host, str) or (host == "" and status != "skipped"):
+        problems.append(f"{where}: host is not a string (it may be empty only on a skipped row)")
+    if not _is_port(row.get("port")):
+        problems.append(f"{where}: port {row.get('port')!r} is not an integer 1-65535")
+    # The receipt (invariant 6): an observation without its path, vantage and time is not publishable data.
+    for name in ("path_id", "vantage"):
+        if not _is_text(row.get(name)):
+            problems.append(f"{where}: receipt field {name} is missing or empty")
+    started = row.get("started_utc")
+    if not isinstance(started, str) or not _STAMP.fullmatch(started) or not _parses(started):
+        problems.append(
+            f"{where}: receipt field started_utc {started!r} is not YYYY-MM-DDTHH:MM:SSZ"
+        )
+    duration = row.get("duration_ms")
+    if not isinstance(duration, int) or isinstance(duration, bool) or duration < 0:
+        problems.append(
+            f"{where}: receipt field duration_ms {duration!r} is not a non-negative integer"
+        )
+    for name in ("detail", "peer_address", "tls_version"):
+        if name in row and not _is_text(row[name]):
+            problems.append(f"{where}: {name} is present but not a non-empty string")
+    length = row.get("chain_length")
+    if "chain_length" in row and (
+        not isinstance(length, int) or isinstance(length, bool) or length < 1
+    ):
+        problems.append(f"{where}: chain_length {length!r} is not a positive integer")
+    if status is not None:
+        problems.extend(_check_status(where, status, row))
+    return problems
+
+
+def _check_status(where: str, status: str, row: dict[str, Any]) -> list[str]:
+    """What each status must and must not carry: the fields that make it mean what it says."""
     problems: list[str] = []
+    if status != "captured":
+        if "certificates" in row:
+            problems.append(f"{where}: carries certificates but is not captured")
+        if "embedded_sct_log_ids" in row:
+            problems.append(f"{where}: carries embedded_sct_log_ids but is not captured")
+        if not _is_text(row.get("detail")):
+            problems.append(f"{where}: a {status} row must say why in detail")
+        if status == "limit" and "chain_length" not in row:
+            problems.append(
+                f"{where}: a limit row must carry the chain_length it refused to retain"
+            )
+        if status != "limit" and "chain_length" in row:
+            problems.append(f"{where}: a {status} row has no chain to count")
+        if status == "skipped" and "peer_address" in row:
+            problems.append(f"{where}: a skipped row was never dialled and has no peer_address")
+        return problems
+    certificates = row.get("certificates")
+    if not certificates:
+        return [f"{where}: captured without retained certificates"]
     if not isinstance(certificates, list):
         return [f"{where}: certificates is not a list"]
-    for expected, item in enumerate(certificates):
-        if not isinstance(item, dict) or item.get("position") != expected:
+    if len(certificates) > MAX_CERTIFICATES:
+        problems.append(
+            f"{where}: {len(certificates)} certificates retained; at most {MAX_CERTIFICATES}"
+        )
+    if row.get("chain_length") != len(certificates):
+        problems.append(
+            f"{where}: chain_length {row.get('chain_length')!r} is not the {len(certificates)} retained"
+        )
+    for name in ("peer_address", "tls_version"):
+        if name not in row:
+            problems.append(f"{where}: a captured row must carry {name}")
+    scts = row.get("embedded_sct_log_ids")
+    if scts is not None and (
+        not isinstance(scts, list)
+        or not all(isinstance(item, str) and _HEX64.fullmatch(item) for item in scts)
+    ):
+        problems.append(
+            f"{where}: embedded_sct_log_ids is not a list of 64-digit lowercase hex log IDs"
+        )
+    problems.extend(_check_certificates(where, certificates))
+    return problems
+
+
+def _check_certificates(where: str, certificates: list[Any]) -> list[str]:
+    problems: list[str] = []
+    for expected, item in enumerate(certificates[:MAX_CERTIFICATES]):
+        position = item.get("position") if isinstance(item, dict) else None
+        if not isinstance(position, int) or isinstance(position, bool) or position != expected:
             problems.append(f"{where}: certificate {expected} is out of order or malformed")
             continue
+        unknown = sorted(str(key) for key in item if key not in _CERTIFICATE_KEYS)
+        if unknown:
+            problems.append(f"{where}: certificate {expected} has unknown keys {unknown}")
+        encoded = item.get("der_b64")
+        if not isinstance(encoded, str) or len(encoded) > _MAX_B64:
+            problems.append(
+                f"{where}: certificate {expected} der_b64 is not a string within the size limit"
+            )
+            continue
         try:
-            raw = base64.b64decode(str(item.get("der_b64", "")), validate=True)
+            raw = base64.b64decode(encoded, validate=True)
         except ValueError:
             problems.append(f"{where}: certificate {expected} is not base64")
             continue
         if not raw:
             problems.append(f"{where}: certificate {expected} has no raw bytes")
-        elif hashlib.sha256(raw).hexdigest() != item.get("sha256"):
+            continue
+        if hashlib.sha256(raw).hexdigest() != item.get("sha256"):
             problems.append(f"{where}: certificate {expected} sha256 does not match its bytes")
+        if _spki_or_none(raw) != item.get("spki_sha256"):
+            problems.append(
+                f"{where}: certificate {expected} spki_sha256 {item.get('spki_sha256')!r} "
+                "is not what its bytes give"
+            )
     return problems

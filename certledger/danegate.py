@@ -30,6 +30,17 @@ The rules, read through the primarysource `rfc_*` tools on 2026-11-14:
   and PKIX-EE(1) still need a trusted CA (section 4 paragraph 1), which is the anchor decision: those answers are
   `PATH_VALIDATION_PENDING`, kept apart from a miss and never counted as authentication.
 
+**Resolved since (2026-11-14, `cl.dane-ta-path`, `cl.dane-ta-full-absent`, `cl.dnssec-bind`).** Given a time `at`
+and reference identifiers (`danenames`), a DANE-TA(2) route is walked by `danepath.validate_dane_ta`: path validation
+to the matched anchor, the leaf name check (RFC7671§10.2¶3) and the topmost-signed-by fallback (RFC7671§5.2.3¶10).
+A "DANE-TA(2) Cert(0) Full(0)" certificate absent from the handshake is a candidate anchor (RFC7671§5.2.2¶5), so
+a conformant server that omits it is no longer answered with NO_MATCH, the impostor's answer.
+`PATH_VALIDATION_PENDING` now means only that the caller withheld `at` or the identifiers. PKIX-TA(0) and
+PKIX-EE(1) need a PKIX trust store certledger does not keep (no ambient trust): they answer
+`PKIX_TRUST_STORE_REQUIRED` and never fall back to anything else. The status may be a `dnssecbind.BoundStatus`,
+which carries the owner name it covers; with `tlsa_owner` given, a status bound to another owner name, or to
+another type, opens nothing (RFC4035§4.3: each status describes one RRset; RFC7673§3.1¶3: the whole alias chain).
+
 What certledger adds to the RFCs, and why it is stricter: RFC 6698 lets a client with no usable TLSA input carry
 on with ordinary TLS. Trust model invariant 7 ("Never silently downgrade") says failing DNSSEC validation, or
 TLSA being absent, "moves data to `UNAUTHENTICATED`". So every answer except `AUTHENTICATED` sets
@@ -40,18 +51,28 @@ that answered is in that position, which is unpublishable and not public).
 
 from __future__ import annotations
 
+import datetime
 import enum
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
+import sigwire.verify
+from pkix.identity import ReferenceIdentifier
+from pkix.revocation import RevocationChecker
+
 from .dane import (
     DEFAULT_STRENGTH,
     USAGE_DANE_EE,
+    USAGE_PKIX_EE,
+    USAGE_PKIX_TA,
     ChainMatch,
     Outcome,
     TlsaRecord,
     match_chain,
 )
+from .danenames import ReferenceIds
+from .danepath import DaneTaResult, TaStatus, dane_ta_candidates, validate_dane_ta
+from .dnssecbind import BoundStatus, DnssecStatus
 from .states import PathOutcome
 
 __all__ = [
@@ -60,15 +81,6 @@ __all__ = [
     "GateStatus",
     "dane_gate",
 ]
-
-
-class DnssecStatus(enum.StrEnum):
-    """RFC 4035 section 4.3 paragraphs 2-5, with `namespy.validate.SecurityStatus`'s values."""
-
-    SECURE = "secure"
-    INSECURE = "insecure"
-    BOGUS = "bogus"
-    INDETERMINATE = "indeterminate"
 
 
 class GateStatus(enum.StrEnum):
@@ -85,8 +97,16 @@ class GateStatus(enum.StrEnum):
     NO_USABLE_RECORDS = "no-usable-records"
     #: Secure RRset, usable associations, none selects the presented chain: the impostor (paragraph 9).
     NO_MATCH = "no-match"
-    #: A usage 0, 1 or 2 association matched, which needs path validation and, for 0 and 1, a trusted CA.
+    #: A DANE-TA(2) route exists but the caller gave no time or no reference identifiers to walk it with.
     PATH_VALIDATION_PENDING = "path-validation-pending"
+    #: A DANE-TA(2) route was walked and failed: the path, or the leaf name check (RFC7671§10.2¶3).
+    DANE_TA_REJECTED = "dane-ta-rejected"
+    #: A DANE-TA(2) route was walked and pkix could not decide: unknown, never "forged".
+    DANE_TA_UNSUPPORTED = "dane-ta-unsupported"
+    #: Only PKIX-TA(0) or PKIX-EE(1) matched; they need a PKIX trust store, which certledger does not keep.
+    PKIX_TRUST_STORE_REQUIRED = "pkix-trust-store-required"
+    #: The status handed in was bound to another owner name or type than the TLSA RRset asked for.
+    UNBOUND_STATUS = "unbound-status"
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +117,7 @@ class DaneVerdict:
     dnssec: DnssecStatus
     detail: str
     match: ChainMatch | None = None
+    path: DaneTaResult | None = None
 
     @property
     def authenticated(self) -> bool:
@@ -114,19 +135,37 @@ class DaneVerdict:
 
 
 def dane_gate(
-    dnssec: DnssecStatus | str,
+    dnssec: DnssecStatus | str | BoundStatus,
     records: Sequence[TlsaRecord],
     chain: Sequence[bytes],
     *,
     strength: Sequence[int] = DEFAULT_STRENGTH,
+    tlsa_owner: str | None = None,
+    at: datetime.datetime | None = None,
+    references: ReferenceIds | Sequence[ReferenceIdentifier] | None = None,
+    revocation: RevocationChecker | None = None,
+    policy: sigwire.verify.Policy = sigwire.verify.DEFAULT,
 ) -> DaneVerdict:
     """Decide whether a TLSA RRset with security status `dnssec` authenticates `chain` (DER, end-entity first).
 
-    `dnssec` is the validator's status for the RRset `records` came from; a string must be one of the four
-    `DnssecStatus` values, and anything else raises `ValueError` rather than being read as some status. The
-    records are read only for a secure RRset (RFC 6698 section 4.1 paragraphs 3-5).
+    `dnssec` is the validator's status for the RRset `records` came from: a `dnssecbind.BoundStatus`, or a bare
+    string or `DnssecStatus`, which is the caller's assertion that it covers this RRset. A string must be one of
+    the four values; anything else raises `ValueError` rather than being read as some status. With `tlsa_owner`
+    given, a `BoundStatus` for another owner name or another type is `UNBOUND_STATUS` and no record is read. The
+    records are read only for a secure RRset (RFC 6698 section 4.1 paragraphs 3-5). `at` and `references` let a
+    DANE-TA(2) route be walked (`danepath.validate_dane_ta`); without them it stays `PATH_VALIDATION_PENDING`.
     """
-    status = DnssecStatus(dnssec)
+    if isinstance(dnssec, BoundStatus):
+        status = dnssec.status
+        if tlsa_owner is not None and not dnssec.covers(tlsa_owner, "TLSA"):
+            return DaneVerdict(
+                GateStatus.UNBOUND_STATUS,
+                status,
+                f"the {dnssec.rtype} status handed in covers {dnssec.owner}, not TLSA at {tlsa_owner}: "
+                "a verdict about another RRset says nothing about this one (RFC4035§4.3)",
+            )
+    else:
+        status = DnssecStatus(dnssec)
     if status is DnssecStatus.BOGUS:
         return DaneVerdict(
             GateStatus.BOGUS,
@@ -148,14 +187,6 @@ def dane_gate(
             f"secure RRset with no usable association ({len(result.unusable)} unusable)",
             result,
         )
-    if result.outcome is Outcome.NO_MATCH:
-        return DaneVerdict(
-            GateStatus.NO_MATCH,
-            status,
-            "secure RRset with usable associations, none of which selects the presented chain: "
-            "the handshake must be aborted (RFC 6698 section 4.1 paragraph 9)",
-            result,
-        )
     if any(record.usage == USAGE_DANE_EE for record, _ in result.matched):
         return DaneVerdict(
             GateStatus.AUTHENTICATED,
@@ -164,11 +195,60 @@ def dane_gate(
             "(RFC 7671 section 5.1 paragraph 2)",
             result,
         )
-    usages = sorted({record.usage for record, _ in result.matched})
+    pkix_usages = sorted(
+        {r.usage for r, _ in result.matched if r.usage in (USAGE_PKIX_TA, USAGE_PKIX_EE)}
+    )
+    pkix_note = (
+        f"; usage(s) {pkix_usages} also matched and need a PKIX trust store certledger does not keep"
+        if pkix_usages
+        else ""
+    )
+    if dane_ta_candidates(records, chain, strength=strength):
+        if at is None or references is None:
+            return DaneVerdict(
+                GateStatus.PATH_VALIDATION_PENDING,
+                status,
+                "a DANE-TA(2) route exists, but no time or no reference identifiers were given to walk it "
+                "(RFC7671§5.2¶5, §10.2¶3)" + pkix_note,
+                result,
+            )
+        path = validate_dane_ta(
+            records,
+            chain,
+            at,
+            references,
+            strength=strength,
+            revocation=revocation,
+            policy=policy,
+        )
+        if path.status is TaStatus.AUTHENTICATED:
+            return DaneVerdict(
+                GateStatus.AUTHENTICATED,
+                status,
+                f"secure RRset and a validated DANE-TA(2) path: {path.detail}",
+                result,
+                path,
+            )
+        if path.status is not TaStatus.NO_CANDIDATE:
+            gate = (
+                GateStatus.DANE_TA_UNSUPPORTED
+                if path.status is TaStatus.UNSUPPORTED
+                else GateStatus.DANE_TA_REJECTED
+            )
+            return DaneVerdict(gate, status, path.detail + pkix_note, result, path)
+    if pkix_usages:
+        return DaneVerdict(
+            GateStatus.PKIX_TRUST_STORE_REQUIRED,
+            status,
+            f"matched only by usage(s) {pkix_usages}, which need path validation to a PKIX trust anchor "
+            "(RFC 7671 section 4 paragraph 1); certledger keeps no PKIX trust store, so they never "
+            "authenticate here and nothing falls back in their place",
+            result,
+        )
     return DaneVerdict(
-        GateStatus.PATH_VALIDATION_PENDING,
+        GateStatus.NO_MATCH,
         status,
-        f"matched only by usage(s) {usages}, which need path validation"
-        " (and for 0 and 1 a trusted CA) before they authenticate",
+        "secure RRset with usable associations, none of which selects the presented chain and no "
+        "DANE-TA(2) anchor validates it: the handshake must be aborted (RFC 6698 section 4.1 paragraph 9)",
         result,
     )

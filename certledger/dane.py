@@ -38,9 +38,11 @@ validator's habits:
 
 - **usage 2 may select position 0.** RFC 6698 section 2.1.1 calls usage 2 "a certificate", with no CA
   requirement, and RFC 7671 section 5.2 paragraph 1 contemplates "2 0 0" records "that publish the server
-  certificate in full": the one case in which the TA certificate may be absent from the handshake is a record
-  that *is* the end-entity certificate. A matched position 0 is then a path of one certificate with itself as the
-  anchor; the name checks of section 5.2 paragraph 5 still apply, and they are the path builder's.
+  certificate in full". A matched position 0 is then a path of one certificate with itself as the anchor; the
+  name checks of section 5.2 paragraph 5 still apply (`danepath`). That is not the only case in which the TA
+  certificate may be absent from the handshake: RFC7671§5.2.2¶5 makes every "DANE-TA(2) Cert(0) Full(0)" record's
+  certificate optional there, and the client MUST still verify the chain. Such a certificate is selected by no
+  presented position, so `match_chain` cannot report it; `danepath.validate_dane_ta` loads it as the anchor.
 - **usage 0 may select position 0 only if that certificate is a CA.** Section 2.1.1 says usage 0 specifies "a CA
   certificate ... that MUST be found in any of the PKIX certification paths", and requires "a CA certificate that
   matches the TLSA record" to be part of a valid path. A leaf that merely has the same bytes as a record is not

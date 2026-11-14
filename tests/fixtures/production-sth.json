@@ -1,6 +1,7 @@
 {
   "provenance": {
-    "fetched_utc": "2026-11-05T20:40:00Z",
+    "fetched_utc": null,
+    "fetched_utc_note": "The value recorded here before 2026-11-14 was 2026-11-05T20:40:00Z, which is impossible: the newest signed head in this file is dated 2026-11-06T13:20:46Z (its timestamp field, milliseconds; RFC 6962 section 3.2), so the fetch cannot predate it. This file is a verbatim copy of ctspy's tests/fixtures/xenon2026h2-sth.json (certledger 35b553f); the real fetch lies between that head time and ctspy de5b0fe, 2026-11-06T13:29:09Z, which added the original. The exact time was not recorded. The response bodies below are unchanged.",
     "url": "https://ct.googleapis.com/logs/eu1/xenon2026h2/ct/v1/get-sth",
     "log_description": "Google Xenon2026h2",
     "key_source": "Chrome CT log list v96.2 (log_list_timestamp 2026-11-05T13:36:08Z), recorded in tests/fixtures/log-pins.toml",

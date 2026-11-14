@@ -40,8 +40,13 @@ authoritative is the entire product. Consequences:
 
 ## Two tiers, because they are different problems
 
-The corpus is billions of entries - one half-year log held about 242 million when measured
-on 2026-11-05. Storing and indexing all of it first is the classic way this project fails.
+The corpus is billions of entries. One half-year Google log, Xenon2026h2, signed a head of
+3,024,195,456 entries at 2026-11-06T13:02:46Z (`tests/fixtures/production-sth.json`; the signature
+verifies offline under the key in `tests/fixtures/log-pins.toml`), and the smallest half-year head
+the repository holds, Xenon2027h1's, already counted 750,513,740 at 2026-11-06T19:45:53Z
+(`tests/fixtures/midwindow-corpus.json`). These are `tree_size` values, so they count leaves, not distinct
+certificates. An earlier "about 242 million" figure stood here with no head behind it and has been removed.
+Storing and indexing all of it first is the classic way this project fails.
 
 **Tier A - the CA layer, held in full.** Every entry with `cA=TRUE`. Its true cardinality is
 a measurement we do not have yet (trust model §11), but it is orders of magnitude smaller

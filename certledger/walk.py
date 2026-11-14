@@ -107,8 +107,9 @@ class Gap:
 class WalkBudget:
     """How far a walk may go before it stops and records what it did not reach.
 
-    `page` is what the walk *asks* for. One half-year Google log held about 242 million entries when
-    measured, which at Google's observed 32-entry answer is roughly 7.6 million requests - so a walk with no
+    `page` is what the walk *asks* for. Google's Xenon2027h1 signed a head of 750,513,740 entries on
+    2026-11-06 (`tests/fixtures/midwindow-corpus.json`), which at Google's observed 32-entry answer is about
+    23.5 million requests, and Xenon2026h2's signed 3,024,195,456 is about 94.5 million - so a walk with no
     budget is not a thorough walk, it is a walk that never reports.
     """
 

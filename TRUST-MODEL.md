@@ -374,8 +374,11 @@ Written down because a trust model with quiet assumptions is worse than a short 
   important, which changes phase 4's cost-benefit.
 - **CA-layer cardinality is estimated, not measured**: the claim that the `cA=TRUE`
   layer is orders of magnitude smaller than the leaf layer needs a number from a real
-  walk. Leaf volume is bounded below by one half-year log holding about 242 million
-  entries, which is why deduplication and partitioning precede any storage decision.
+  walk. Leaf volume is bounded below by signed heads: Google's Xenon2026h2 signed
+  `tree_size` 3,024,195,456 at 2026-11-06T13:02:46Z (`tests/fixtures/production-sth.json`,
+  verified offline under the key in `tests/fixtures/log-pins.toml`), and the smallest
+  half-year head on record, Xenon2027h1's, is 750,513,740. That is why deduplication and
+  partitioning precede any storage decision.
 - **Per-log rate limits and walk cost are unmeasured**, as is whether public archives
   cover every currently usable log. Both affect phase 2 feasibility directly.
 - Third-party DoH and DoT providers' terms of use for automated auditor traffic are

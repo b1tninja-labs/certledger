@@ -23,11 +23,16 @@ classifiers = [
   "Programming Language :: Python :: 3 :: Only",
   "Topic :: Security",
 ]
-# Two dependencies, and both are load-bearing rather than convenient.
+# Each dependency is load-bearing rather than convenient.
 #
 # asn1core is here because trust model I3 forbids verifying a signature over anything other
 # than the stored original octets, and the codec available before it discarded them. This is
 # the reason that codec exists; PORTFOLIO.md section 6 records the edge.
+#
+# pkix is here for one row, `cl.dane-topmost-signed-by` (RFC 7671 section 5.2.3 paragraph 10), and decides no
+# trust: it answers "does this certificate's signature verify under that key" and "is it inside its validity
+# period", the way asn1core answers "what are these bytes". docs/strategy.md has the justification. pkix in
+# turn needs idnawire and sigwire[verify], which resolve from the sibling checkouts in the same way.
 #
 # cryptography supplies the TLS handshake and the signature primitives. Trust model I10 says
 # verification must not be pluggable and no runtime dependency may make a *trust decision*:
@@ -37,6 +42,7 @@ classifiers = [
 dependencies = [
   "asn1core",
   "ctspy",
+  "pkix",
   "cryptography>43",
 ]
 
@@ -61,11 +67,11 @@ anchors = "certledger/anchors"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# "../asn1core" and "../ctspy" resolve the two hard dependencies from the sibling checkouts in the
+# "../asn1core", "../ctspy" and "../pkix" (with the idnawire and sigwire it needs) resolve the hard dependencies from the sibling checkouts in the
 # portfolio workspace. At release time they are versions on PyPI and these entries go away; until
 # then an installed-but-stale copy of either would be worse than a path, because the codec and the
 # Merkle layer are the things being relied on for byte fidelity and proof verification.
-pythonpath = [".", "../asn1core", "../ctspy"]
+pythonpath = [".", "../asn1core", "../ctspy", "../pkix", "../idnawire", "../sigwire"]
 addopts = "-ra"
 
 [tool.coverage.run]
@@ -112,12 +118,12 @@ strict = true
 warn_unused_ignores = true
 warn_redundant_casts = true
 files = ["certledger", "tests"]
-mypy_path = "../asn1core:../ctspy"
+mypy_path = "../asn1core:../ctspy:../pkix:../idnawire:../sigwire"
 
 # The two sibling dependencies are written against their own strictness settings, not this project's
 # (`strict = true` here; ctspy allows untyped CLI helpers, for instance). Errors inside a dependency
 # are that dependency's gate to fail - reporting them here would mean certledger cannot go green
 # until someone else's style is fixed, which is a different task with a different owner.
 [[tool.mypy.overrides]]
-module = ["ctspy.*", "asn1core.*"]
+module = ["ctspy.*", "asn1core.*", "pkix.*", "idnawire.*", "sigwire.*"]
 follow_imports = "silent"

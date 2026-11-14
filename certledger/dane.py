@@ -50,9 +50,22 @@ validator's habits:
 - usages 1 and 3 match the end-entity certificate and anchor nothing.
 
 Neither RFC says this in one sentence; it is the reading the quoted sentences support, and RFC 6698's one erratum
-(3594, rejected) does not touch it. The fallback of RFC 7671 section 5.2.3 paragraph 10 (the topmost chain
-certificate signed by a "2 1 0" key) selects no presented certificate, so it is not a position and is the path
-builder's alone.
+(3594, rejected) does not touch it.
+
+The fallback of RFC 7671 section 5.2.3 paragraph 10 (`cl.dane-topmost-signed-by`, `topmost_signed_by`) selects no
+presented certificate, so it is not a position and `match_chain` does not report it. The paragraph reads (counting
+the four list items of the section's second paragraph as paragraphs): "If none of the server's certificate chain
+elements match a public key specified in a TLSA record, and at least one "DANE-TA(2) SPKI(1) Full(0)" TLSA record
+is available, it is RECOMMENDED that clients check to see whether or not the topmost certificate in the chain is
+signed by the provided public key and has not expired, and in that case consider the server authenticated,
+provided the rest of the chain passes validation, including leaf certificate name checks." `topmost_signed_by`
+answers the two checks it names, signed-by and not expired, and the "none match" precondition, and nothing more:
+the validation of the rest of the chain and the name check are the path builder's, and trust model I7 still
+applies, so a signature algorithm or key this code cannot verify is `UNSUPPORTED` and never "forged" or
+"authenticated". The signature check is `pkix.validity.check_signature_with_spki`, over the certificate's stored
+`tbsCertificate` octets (trust model I3), and the validity check is `pkix.validity.check_validity` at a time the
+caller supplies: this module reads no clock. `pkix` is a sibling dependency for these two functions only and
+decides no trust (docs/strategy.md).
 
 Errata: RFC 6698 has one on file (3594, rejected, section 2.1.1); RFC 7671 has none. RFC 6698 is also updated by
 RFC 7218 (descriptive acronyms for the three fields) and RFC 8749 (DLV to Historic, and the DLV resource record
@@ -62,12 +75,23 @@ excluded); `info` was read for both and neither was read in full, so nothing her
 
 from __future__ import annotations
 
+import datetime
 import enum
 import hashlib
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import sigwire.verify
 from asn1core import Asn1Error, subject_public_key_info
+from pkix.errors import (
+    MalformedAlgorithm,
+    MalformedCertificate,
+    PkixError,
+    SignatureInvalid,
+    SignaturePolicyRefused,
+    SignatureUnsupported,
+)
+from pkix.validity import check_signature_with_spki, check_validity
 
 from .entries import certificate_ca_flag
 from .errors import CertLedgerError
@@ -87,10 +111,13 @@ __all__ = [
     "Outcome",
     "TlsaFormatError",
     "TlsaRecord",
+    "TopmostSignedBy",
+    "TopmostStatus",
     "agile_subset",
     "match_chain",
     "parse_rdata",
     "select",
+    "topmost_signed_by",
     "trust_anchor_matches",
     "unusable_reason",
 ]
@@ -311,3 +338,106 @@ def trust_anchor_matches(result: ChainMatch, chain: Sequence[bytes]) -> AnchorMa
             continue
         anchors.append((record, position))
     return AnchorMatches(tuple(anchors), tuple(excluded))
+
+
+class TopmostStatus(enum.Enum):
+    """The answers of `topmost_signed_by`. Only `SIGNED` makes the topmost certificate an acceptable anchor."""
+
+    #: No usable "2 1 0" record, no chain, or a chain element already matches a usage-2 record: the paragraph
+    #: does not apply and the ordinary rule (`trust_anchor_matches`) decides.
+    NOT_APPLICABLE = "not-applicable"
+    #: The topmost certificate verifies under a "2 1 0" record's key and is inside its validity period.
+    SIGNED = "signed"
+    #: The topmost certificate is outside its validity period at the supplied time.
+    NOT_CURRENT = "not-current"
+    #: Every "2 1 0" key was checked and none verifies the signature.
+    NOT_SIGNED = "not-signed"
+    #: At least one check could not be made (an algorithm or key this code does not verify, a policy
+    #: refusal, an unreadable key) and none succeeded. A statement about this code, not about the server.
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True, slots=True)
+class TopmostSignedBy:
+    """`status`, the record whose key verified when it is `SIGNED`, and what was found otherwise."""
+
+    status: TopmostStatus
+    record: TlsaRecord | None = None
+    detail: str = ""
+
+    @property
+    def eligible(self) -> bool:
+        """True only for `SIGNED`; a necessary condition for acting as an anchor, not a verdict."""
+        return self.status is TopmostStatus.SIGNED
+
+
+def topmost_signed_by(
+    records: Sequence[TlsaRecord],
+    chain: Sequence[bytes],
+    at: datetime.datetime,
+    *,
+    strength: Sequence[int] = DEFAULT_STRENGTH,
+    policy: sigwire.verify.Policy = sigwire.verify.DEFAULT,
+) -> TopmostSignedBy:
+    """RFC 7671 section 5.2.3 paragraph 10: is the chain's topmost certificate signed by a "2 1 0" key?
+
+    `chain` is the presented chain, end-entity certificate first; the topmost certificate is its last element
+    (the whole chain when only the end-entity certificate was sent). `at` is the time to test the topmost
+    certificate's validity at, and must be timezone-aware. A caller that gets `SIGNED` has settled two of the
+    paragraph's conditions; it must still validate the rest of the chain and check the leaf's names, which is
+    the path builder's. Raises `ValueError` for a naive `at`.
+    """
+    if at.tzinfo is None:
+        raise ValueError("`at` must be timezone-aware (this module reads no clock)")
+    keys = [
+        record
+        for record in records
+        if (record.usage, record.selector, record.matching)
+        == (USAGE_DANE_TA, SELECTOR_SPKI, MATCH_FULL)
+        and unusable_reason(record) is None
+    ]
+    if not keys:
+        return TopmostSignedBy(
+            TopmostStatus.NOT_APPLICABLE, detail='no usable "2 1 0" record is available'
+        )
+    if not chain:
+        return TopmostSignedBy(TopmostStatus.NOT_APPLICABLE, detail="the chain is empty")
+    matches = match_chain(records, chain, strength=strength)
+    if any(record.usage == USAGE_DANE_TA for record, _ in matches.matched):
+        return TopmostSignedBy(
+            TopmostStatus.NOT_APPLICABLE,
+            detail="a chain element matches a DANE-TA(2) record, so the ordinary rule applies",
+        )
+    top = chain[-1]
+    try:
+        validity = check_validity(top, at)
+    except (PkixError, Asn1Error) as exc:
+        return TopmostSignedBy(
+            TopmostStatus.UNSUPPORTED, detail=f"the topmost certificate is unreadable: {exc}"
+        )
+    if not validity.ok:
+        return TopmostSignedBy(
+            TopmostStatus.NOT_CURRENT,
+            detail=f"the topmost certificate is {validity.reason.replace('_', ' ')} at {at.isoformat()}",
+        )
+    problems: list[str] = []
+    for record in keys:
+        try:
+            check_signature_with_spki(top, record.data, policy=policy)
+        except SignatureInvalid:
+            continue
+        except (
+            SignatureUnsupported,
+            SignaturePolicyRefused,
+            MalformedAlgorithm,
+            MalformedCertificate,
+            Asn1Error,
+        ) as exc:
+            problems.append(f"{type(exc).__name__}: {exc}")
+            continue
+        return TopmostSignedBy(TopmostStatus.SIGNED, record)
+    if problems:
+        return TopmostSignedBy(TopmostStatus.UNSUPPORTED, detail="; ".join(problems))
+    return TopmostSignedBy(
+        TopmostStatus.NOT_SIGNED, detail='no "2 1 0" key verifies the topmost certificate'
+    )

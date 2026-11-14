@@ -11,8 +11,8 @@ root - so do not simplify `WalkReport.complete` or `may_claim_absent` into a com
 gated by derivation (`publishable`, `supports_absence`), never by a field a caller sets, and a freeze outlives
 every subsequent good pass until a `HumanDecision` naming a person and a date clears it.
 
-**Dependencies.** Standard library, `asn1core` and `ctspy` by sibling path (see `pyproject.toml`'s pytest
-`pythonpath`), and the `cryptography` package for the TLS handshake and signature primitives only. No other
+**Dependencies.** Standard library, `asn1core`, `ctspy` and `pkix` by sibling path (see `pyproject.toml`'s pytest
+`pythonpath`; `pkix` is for `cl.dane-topmost-signed-by` only and decides no trust, `docs/strategy.md`), and the `cryptography` package for the TLS handshake and signature primitives only. No other
 ASN.1 or X.509 library may be added: parsing is asn1core's, and the specification spine is `docs/rfc-map.md`.
 
 **A logged certificate is stored whatever its encoding.** `entries.py` reads strict DER first and BER second and

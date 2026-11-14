@@ -13,12 +13,13 @@ import hashlib
 from dataclasses import dataclass
 
 import pytest
+from _support import a_receipt
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
-from certledger import dane
+from certledger import PathOutcome, PublicationRefused, State, TrustClass, assess, dane
 from certledger.dane import (
     MATCH_FULL,
     MATCH_SHA256,
@@ -33,6 +34,9 @@ from certledger.dane import (
     TlsaFormatError,
     TlsaRecord,
 )
+from certledger.danegate import DaneVerdict, DnssecStatus, GateStatus, dane_gate
+from certledger.heads import HeadRecord
+from certledger.states import LogObservation
 
 NOW = datetime.datetime(2026, 11, 13, tzinfo=datetime.UTC)
 
@@ -359,3 +363,150 @@ def test_matches_deeper_in_the_chain_anchor_and_end_entity_usages_anchor_nothing
         (USAGE_DANE_TA, 2),
     ]
     assert result.excluded == ()
+
+
+# `cl.dane`, offline half: the DNSSEC gate (`certledger.danegate`) and what it hands `states.assess`. The DNSSEC
+# status arrives as data, as it will from namespy's validator; RFC 6698 section 4.1 paragraphs 2-5 and 9, RFC 4035
+# section 4.3 paragraphs 2-5 and RFC 7671 section 5.1 paragraph 2, read through rfclib on 2026-11-14.
+
+GATE_LOG_ID = b"\x01" * 32
+GATE_ORIGIN = "https://log.example.test"
+GATE_NOW = datetime.datetime(2026, 11, 14, 12, 0, tzinfo=datetime.UTC)
+
+
+def _gated_pass(verdict: DaneVerdict) -> LogObservation:
+    """One path that answered with a head, gated by `verdict`, assessed as the only path of the pass."""
+    head = HeadRecord(
+        log_id=GATE_LOG_ID,
+        tree_size=100,
+        root_hash=b"\x02" * 32,
+        timestamp=int(GATE_NOW.timestamp() * 1000),
+        accepted_utc=GATE_NOW.isoformat(),
+        receipt=a_receipt(),
+        bootstrap=False,
+    )
+    answered = PathOutcome(path_id="p-local", trust_class=TrustClass.LOCAL, head=head)
+    return assess(GATE_LOG_ID, GATE_ORIGIN, (verdict.apply(answered),), now=GATE_NOW)
+
+
+def _assert_unauthenticated(observation: LogObservation) -> None:
+    assert observation.state is State.UNAUTHENTICATED
+    assert not observation.publishable
+    assert not observation.public
+    assert observation.alert
+    with pytest.raises(PublicationRefused):
+        observation.require_publishable()
+
+
+def test_impostor_endpoint_is_unauthenticated(
+    chain: tuple[Presented, Presented, Presented],
+) -> None:
+    """A secure RRset whose usable associations select none of the presented chain is the impostor.
+
+    RFC 6698 section 4.1 paragraph 9 makes the handshake abort; certledger records the path as answered but
+    unauthenticated, and `assess` caps the pass at `UNAUTHENTICATED`, which is neither publishable nor public.
+    """
+    leaf, mid, root = chain
+    genuine_key = ec.generate_private_key(ec.SECP256R1())
+    genuine = _cert("host.test", genuine_key, "mid.test", genuine_key)
+    records = [
+        record(USAGE_DANE_EE, SELECTOR_SPKI, MATCH_SHA256, genuine.spki),
+        record(USAGE_DANE_TA, SELECTOR_CERT, MATCH_SHA256, genuine.der),
+    ]
+    verdict = dane_gate(DnssecStatus.SECURE, records, ders((leaf, mid, root)))
+    assert verdict.status is GateStatus.NO_MATCH
+    assert verdict.match is not None
+    assert verdict.match.outcome is Outcome.NO_MATCH
+    assert not verdict.authenticated
+    _assert_unauthenticated(_gated_pass(verdict))
+
+
+def test_secure_and_matching_dane_ee_authenticates_and_assess_decides_the_state(
+    chain: tuple[Presented, Presented, Presented],
+) -> None:
+    """RFC 7671 section 5.1 paragraph 2: a DANE-EE(3) match on a secure RRset authenticates the server.
+
+    The gate does not choose the state: one authenticated local path is `SINGLE_PATH` by `assess`'s own rule,
+    shown but not published, and the same pass with the gate's bit cleared would have been `UNAUTHENTICATED`.
+    """
+    leaf, mid, root = chain
+    records = [record(USAGE_DANE_EE, SELECTOR_SPKI, MATCH_SHA256, leaf.spki)]
+    verdict = dane_gate("secure", records, ders((leaf, mid, root)))
+    assert verdict.status is GateStatus.AUTHENTICATED
+    assert verdict.authenticated
+    observation = _gated_pass(verdict)
+    assert observation.state is State.SINGLE_PATH
+    assert observation.public
+    assert len(observation.believed) == 1
+    assert observation.believed[0].authenticated
+
+
+def test_a_bogus_rrset_is_unauthenticated_and_its_records_are_never_read(
+    chain: tuple[Presented, Presented, Presented],
+) -> None:
+    """RFC 6698 section 4.1 paragraph 4: bogus stops TLS, so even a record that would match is not read."""
+    leaf, mid, root = chain
+    records = [record(USAGE_DANE_EE, SELECTOR_SPKI, MATCH_SHA256, leaf.spki)]
+    verdict = dane_gate(DnssecStatus.BOGUS, records, ders((leaf, mid, root)))
+    assert verdict.status is GateStatus.BOGUS
+    assert verdict.match is None
+    assert not verdict.authenticated
+    _assert_unauthenticated(_gated_pass(verdict))
+
+
+@pytest.mark.parametrize("status", [DnssecStatus.INSECURE, DnssecStatus.INDETERMINATE])
+def test_an_insecure_or_indeterminate_rrset_authenticates_nothing_even_when_it_would_match(
+    chain: tuple[Presented, Presented, Presented], status: DnssecStatus
+) -> None:
+    """RFC 6698 section 4.1 paragraph 5 makes the RRset unusable; trust model I7 forbids falling back past it."""
+    leaf, mid, root = chain
+    records = [record(USAGE_DANE_EE, SELECTOR_SPKI, MATCH_SHA256, leaf.spki)]
+    verdict = dane_gate(status, records, ders((leaf, mid, root)))
+    assert verdict.status is GateStatus.UNUSABLE_RRSET
+    assert verdict.match is None
+    assert not verdict.authenticated
+    _assert_unauthenticated(_gated_pass(verdict))
+
+
+def test_a_secure_rrset_of_unusable_records_is_not_the_same_answer_as_a_mismatch(
+    chain: tuple[Presented, Presented, Presented],
+) -> None:
+    """Section 4.1 paragraph 9 keeps zero usable records apart from no match; neither authenticates here."""
+    leaf, mid, root = chain
+    unusable = [TlsaRecord(USAGE_DANE_EE, SELECTOR_SPKI, 9, b"\x00" * 32)]
+    verdict = dane_gate(DnssecStatus.SECURE, unusable, ders((leaf, mid, root)))
+    assert verdict.status is GateStatus.NO_USABLE_RECORDS
+    assert verdict.match is not None
+    assert verdict.match.outcome is Outcome.NO_USABLE_RECORDS
+    _assert_unauthenticated(_gated_pass(verdict))
+
+
+def test_a_usage_0_1_or_2_match_waits_for_path_validation_and_does_not_authenticate(
+    chain: tuple[Presented, Presented, Presented],
+) -> None:
+    """RFC 7671 section 4 paragraph 1 and section 5.2 paragraph 5: those usages need more than the match."""
+    leaf, mid, root = chain
+    records = [
+        record(USAGE_DANE_TA, SELECTOR_SPKI, MATCH_SHA256, root.spki),
+        record(USAGE_PKIX_EE, SELECTOR_SPKI, MATCH_SHA256, leaf.spki),
+    ]
+    verdict = dane_gate(DnssecStatus.SECURE, records, ders((leaf, mid, root)))
+    assert verdict.status is GateStatus.PATH_VALIDATION_PENDING
+    assert verdict.match is not None
+    assert verdict.match.outcome is Outcome.MATCH
+    _assert_unauthenticated(_gated_pass(verdict))
+
+
+def test_the_gate_never_restores_authentication_a_path_had_already_lost(
+    chain: tuple[Presented, Presented, Presented],
+) -> None:
+    leaf, mid, root = chain
+    records = [record(USAGE_DANE_EE, SELECTOR_SPKI, MATCH_SHA256, leaf.spki)]
+    verdict = dane_gate(DnssecStatus.SECURE, records, ders((leaf, mid, root)))
+    already = PathOutcome(path_id="p", trust_class=TrustClass.LOCAL, authenticated=False)
+    assert verdict.apply(already).authenticated is False
+
+
+def test_a_status_that_is_not_one_of_the_four_is_refused_not_guessed() -> None:
+    with pytest.raises(ValueError, match="validated"):
+        dane_gate("validated", [], [])

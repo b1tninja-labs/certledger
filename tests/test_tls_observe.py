@@ -37,6 +37,13 @@ VANTAGE = Vantage("local", "test", None, TrustClass.LOCAL)
 SCT_EXTENSION = x509.ObjectIdentifier("1.3.6.1.4.1.11129.2.4.2")
 NOW = "2026-11-13T00:00:00Z"
 
+# `ssl.SSLSocket.get_unverified_chain` exists from Python 3.13; the observer refuses to run without it
+# (`_require_chain_capture`), so a test that runs an observation is skipped on an older interpreter.
+needs_chain_capture = pytest.mark.skipif(
+    not hasattr(ssl.SSLSocket, "get_unverified_chain"),
+    reason="ssl.SSLSocket.get_unverified_chain needs Python 3.13 or newer",
+)
+
 
 def loopback(host: str) -> str:
     return "127.0.0.1"
@@ -157,6 +164,7 @@ def run_for(transport: DirectTransport | None = None) -> ObservationRun:
     )
 
 
+@needs_chain_capture
 def test_the_presented_chain_carries_the_peer_assertion(
     tmp_path: Path, pki: tuple[ec.EllipticCurvePrivateKey, x509.Certificate, x509.Certificate]
 ) -> None:
@@ -185,6 +193,7 @@ def test_the_presented_chain_carries_the_peer_assertion(
     assert text == endpoint.render(json.loads(text)), "byte-stable under a round trip"
 
 
+@needs_chain_capture
 def test_one_handshake_per_host_per_run(
     tmp_path: Path, pki: tuple[ec.EllipticCurvePrivateKey, x509.Certificate, x509.Certificate]
 ) -> None:
@@ -199,6 +208,7 @@ def test_one_handshake_per_host_per_run(
     assert results[0].status == "captured"
 
 
+@needs_chain_capture
 @pytest.mark.parametrize(
     "host",
     ["", "bad host", "x" * 300, "a\x00b.test", "has/slash.test", "user@host.test"],
@@ -215,6 +225,7 @@ def test_a_hostile_name_is_skipped_with_a_reason_and_never_dialled(host: str) ->
     assert result.certificates == ()
 
 
+@needs_chain_capture
 def test_a_closed_port_is_refused_and_a_non_tls_peer_is_no_tls() -> None:
     free = socket.socket()
     free.bind(("127.0.0.1", 0))
@@ -228,6 +239,7 @@ def test_a_closed_port_is_refused_and_a_non_tls_peer_is_no_tls() -> None:
     assert result.certificates == ()
 
 
+@needs_chain_capture
 def test_a_peer_that_never_answers_is_a_timeout() -> None:
     with raw_server("silent") as port:
         run = ObservationRun(loopback, DirectTransport(), VANTAGE, clock=fixed_clock, timeout=0.4)
@@ -235,6 +247,7 @@ def test_a_peer_that_never_answers_is_a_timeout() -> None:
     assert result.status == "timeout"
 
 
+@needs_chain_capture
 def test_a_connection_that_reached_another_address_is_refused_by_the_assertion() -> None:
     """The transport's own check, surfaced as a status: asked for 127.0.0.1, connected to 127.0.0.2."""
 
@@ -254,6 +267,7 @@ def test_a_connection_that_reached_another_address_is_refused_by_the_assertion()
     assert "redirected" in result.detail or "assertion" in result.detail
 
 
+@needs_chain_capture
 def test_more_certificates_than_the_limit_ends_as_a_recorded_limit(
     tmp_path: Path,
     pki: tuple[ec.EllipticCurvePrivateKey, x509.Certificate, x509.Certificate],
@@ -269,6 +283,7 @@ def test_more_certificates_than_the_limit_ends_as_a_recorded_limit(
     assert endpoint.validate(endpoint.document([result])) == []
 
 
+@needs_chain_capture
 def test_an_oversize_certificate_ends_as_a_recorded_limit(
     tmp_path: Path,
     pki: tuple[ec.EllipticCurvePrivateKey, x509.Certificate, x509.Certificate],
@@ -282,6 +297,7 @@ def test_an_oversize_certificate_ends_as_a_recorded_limit(
     assert "octets" in (result.detail or "")
 
 
+@needs_chain_capture
 def test_the_embedded_sct_list_of_the_leaf_is_listed_by_log_id(tmp_path: Path) -> None:
     """RFC 6962 section 3.3: the extension holds an OCTET STRING that holds the `SignedCertificateTimestampList`."""
     ca_key, ca_cert = make_ca()
@@ -499,6 +515,7 @@ def test_validate_refuses_each_hostile_or_malformed_shape_without_raising(
     assert any(fragment in problem for problem in problems), (case, problems)
 
 
+@needs_chain_capture
 def test_observe_refuses_a_port_no_row_could_carry() -> None:
     with pytest.raises(endpoint.ObservationError, match="port"):
         endpoint.observe(
@@ -515,3 +532,33 @@ def test_the_example_in_the_schema_document_validates_and_lists_every_status() -
     assert {row["status"] for row in doc["rows"]} >= {"captured", "refused", "limit"}
     for status in endpoint.STATUSES:
         assert f"| `{status}` |" in text, status
+
+
+def test_an_interpreter_without_get_unverified_chain_is_refused_loudly_before_any_dial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D1 finding 9: `SSLSocket.get_unverified_chain` exists from Python 3.13, and `requires-python` admits 3.12.
+
+    Without it the whole chain cannot be captured, and a leaf-only row would present a truncated chain as the
+    peer's chain, which the module refuses to do. So the missing capability is the library's own
+    `ObservationError`, raised before the name is resolved or a socket is opened, never an `AttributeError`
+    out of a function documented to raise only for a caller's mistake.
+    """
+    monkeypatch.delattr(ssl.SSLSocket, "get_unverified_chain", raising=False)
+    dialled: list[str] = []
+
+    def resolver(host: str) -> str:
+        dialled.append(host)
+        return "127.0.0.1"
+
+    with pytest.raises(endpoint.ObservationError, match="get_unverified_chain"):
+        endpoint.observe(
+            "host.test",
+            port=1,
+            resolver=resolver,
+            transport=DirectTransport(),
+            vantage=VANTAGE,
+        )
+    with pytest.raises(endpoint.ObservationError, match=r"3\.13"):
+        ObservationRun(resolver, DirectTransport(), VANTAGE)
+    assert dialled == []

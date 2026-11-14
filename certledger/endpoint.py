@@ -30,7 +30,8 @@ Rules the portfolio set, enforced here:
   as `limit` with the count, because a truncated chain presented as complete is the worse failure.
 - **The peer's order is kept.** Position 0 is what the peer sent first (RFC 7671 section 5.2.2 states the
   sender's certificate comes first; a peer that violates it is recorded as it sent it). The chain is read with
-  `SSLSocket.get_unverified_chain`, which exists from Python 3.13; `requires-python` here is ">3.12".
+  `SSLSocket.get_unverified_chain`, which exists from Python 3.13; `requires-python` here is ">3.12", so on 3.12
+  `observe` and `ObservationRun` raise `ObservationError` before dialling rather than record a leaf-only chain.
 - **Embedded SCTs** (RFC 6962 section 3.3) of position 0 are listed by log ID, so a join with `ctspy.sct.verify_embedded`
   has what it needs. They are parsed from the certificate's DER structure by `ctspy.certscan`, and a failure
   to parse is recorded as the absence of that field, not as "no SCTs".
@@ -193,6 +194,21 @@ def _embedded_scts(leaf: bytes) -> tuple[str, ...] | None:
         return None
 
 
+def _require_chain_capture() -> None:
+    """Refuse to observe on an interpreter that cannot read the whole presented chain.
+
+    `SSLSocket.get_unverified_chain` exists from Python 3.13 and `requires-python` admits 3.12. The only other
+    reader, `getpeercert(binary_form=True)`, returns the leaf alone, and a one-certificate row would present a
+    truncated chain as what the peer sent, which is the failure this module is built to avoid. So the missing
+    method is the caller's environment problem, reported as `ObservationError` before anything is dialled.
+    """
+    if not hasattr(ssl.SSLSocket, "get_unverified_chain"):
+        raise ObservationError(
+            "this interpreter's ssl.SSLSocket has no get_unverified_chain (Python 3.13 or newer), "
+            "so the presented chain cannot be captured whole; observation is refused, not truncated to the leaf"
+        )
+
+
 def _unverified_context() -> ssl.SSLContext:
     """A client context that verifies nothing and trusts nothing: the point of the capture is what is presented.
 
@@ -229,6 +245,7 @@ def observe(
         raise ObservationError("timeout must be positive")
     if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
         raise ObservationError(f"port {port!r} is not an integer 1-65535")
+    _require_chain_capture()
     started = clock()
     begun = time.monotonic()
     label = vantage.label()
@@ -360,6 +377,9 @@ class ObservationRun:
     clock: Clock = _utc_now
     seen: dict[tuple[str, int], EndpointObservation] = field(default_factory=dict)
     handshakes: int = 0
+
+    def __post_init__(self) -> None:
+        _require_chain_capture()
 
     def observe(self, host: str, port: int = 443) -> EndpointObservation:
         key = (host.strip().lower().removesuffix("."), port)

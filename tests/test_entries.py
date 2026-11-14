@@ -459,3 +459,46 @@ def test_the_strict_failure_is_recorded_by_rule_name() -> None:
             assert stored.der_findings, "a lenient read always says which rule it bent"
     for garbage in (b"", b"\x30\x03\x01", bytes(range(40))):
         assert _record_for_certificate(garbage).der_findings == ()
+
+
+def test_the_ampersand_certificate_is_read_with_der_spelling_and_a_ber_spelled_one_falls_through(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`cl.der-finding-lenient-values`: the middle read bends the value rule only; BER is the last resort.
+
+    The ampersand certificate (Nimbus2027 index 120) is refused by strict DER, accepted by DER with
+    `lenient_values=True` (its spelling is DER), and never reaches the BER read. A certificate whose outer
+    length is spelled non-minimally (a BER spelling, built here from a strict corpus certificate by
+    giving the length one more octet) is refused by both DER reads and read by the BER one.
+    """
+    from certledger import entries as entries_module
+
+    real = typing.cast(typing.Any, entries_module).parse_certificate
+    calls: list[tuple[bool, bool]] = []
+
+    def spy(buffer: bytes, *, der: bool = True, lenient_values: bool = False) -> typing.Any:
+        calls.append((der, lenient_values))
+        return real(buffer, der=der, lenient_values=lenient_values)
+
+    monkeypatch.setattr(entries_module, "parse_certificate", spy)
+
+    entry, log = _ampersand_entry()
+    record = record_from(entry, log["origin"], bytes.fromhex(log["head"]["log_id"]))
+    assert record.certificate is not None
+    assert set(calls) == {(True, False), (True, True)}  # strict, then lenient values, never BER
+    assert record.der_strict is False
+    assert record.parse_issue is None
+
+    strict_certificate = next(
+        stored.certificate
+        for stored in store_from_corpus().entries()
+        if stored.der_strict and stored.certificate and stored.certificate[1] == 0x82
+    )
+    # 30 82 LL LL ...  ->  30 83 00 LL LL ... : the same length in one more octet, which BER allows
+    ber_spelled = strict_certificate[:1] + b"\x83\x00" + strict_certificate[2:]
+    calls.clear()
+    parsed, strict, failure = entries_module._parse_lenient(ber_spelled)
+    assert calls == [(True, False), (True, True), (False, False)]
+    assert parsed is not None
+    assert strict is False
+    assert failure is None

@@ -295,9 +295,20 @@ def _split_certificate(certificate: bytes) -> CertificateParts | None:
 
 
 def _parse_lenient(certificate: bytes) -> tuple[Certificate | None, bool, str | None]:
-    """(parsed certificate or None, whether the strict DER read succeeded, the failure if None)."""
+    """(parsed certificate or None, whether the strict DER read succeeded, the failure if None).
+
+    Three reads, narrowest first (`cl.der-finding-lenient-values`): strict DER; DER spelling with value rules
+    bent (`lenient_values=True`, which keeps a character outside its type's alphabet and lists it in the
+    certificate's `defects`); then BER. A certificate whose only fault is a value, like `&` in a
+    PrintableString, is therefore read with its DER spelling intact and no BER tolerance applied, and only a
+    certificate whose spelling is not DER (a non-minimal length, say) reaches the BER read.
+    """
     try:
         return parse_certificate(certificate), True, None
+    except Asn1Error:
+        pass
+    try:
+        return parse_certificate(certificate, lenient_values=True), False, None
     except Asn1Error:
         pass
     try:

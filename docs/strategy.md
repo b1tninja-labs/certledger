@@ -6,8 +6,8 @@
   codec available before it discarded them. Parsing is asn1core's and nothing else may be added.
 - **`ctspy`**: the Merkle layer, tiles and checkpoints.
 - **`cryptography`**: the TLS handshake and the signature primitives for log signatures.
-- **`pkix`** (sibling path, added 2026-11-13, decided in PORTFOLIO.md section 9 item 15): for one row,
-  `cl.dane-topmost-signed-by`.
+- **`pkix`** (sibling path, added 2026-11-13, decided in PORTFOLIO.md section 9 item 15): first for one row,
+  `cl.dane-topmost-signed-by`; widened 2026-11-14 for the standards pass (below).
 
 ## Why `pkix`, and why it is enough
 
@@ -30,3 +30,27 @@ reports `SIGNED`, `NOT_SIGNED`, `NOT_CURRENT`, `NOT_APPLICABLE` or `UNSUPPORTED`
 which keys or anchors are trusted (the owner's trust-anchor and key-pin question stays open), and never reads a clock
 (the caller supplies `at`). `pkix` in turn needs `idnawire` and `sigwire[verify]`, which resolve from sibling checkouts
 (`pyproject.toml`). `pkix` does not import certledger, so the edge `certledger -> pkix` adds no cycle.
+
+
+## Wider use of `pkix`, 2026-11-14
+
+The owner asked for the gaps against the standards to be closed "based on the standard, not our current limitation".
+Several of them are certificate arithmetic the portfolio already keeps in one place, so certledger now calls `pkix`
+for more than one row. Each use answers a question about bytes; none chooses what to trust:
+
+- `cl.attribution`: `pkix.validity.check_signed_data` and `pkix.chain.may_issue`. Did this certificate's key sign that
+  entry's stored TBS, and may a Precertificate Signing Certificate issue.
+- `cl.sct-issuer-by-signature`, `cl.sct-verify`: `pkix.validity.check_signature_with_spki`, to pick the issuer by signature
+  rather than by chain position.
+- `cl.name-constraints`, `cl.profile-findings`: `pkix.names` and `pkix.extensions` parse constraints, names, basicConstraints
+  and keyUsage the way the path builder does, so a finding here means the same as a refusal there.
+- `cl.names-ulabel`, `cl.dane-reference-ids`: `pkix.identity` converts U-labels and builds reference identifiers (RFC 9525,
+  RFC 7673).
+- `cl.dane-ta-path`: `pkix.result.validate` walks the path from the leaf to the anchor that a DNSSEC-secure TLSA record
+  named. This is the one use that validates a path. The anchor is the record's, the DNSSEC status is supplied by the
+  caller, and `states.assess` still decides what may be published; certledger's own anchors and key pins stay empty
+  until the owner decides them. PKIX-TA(0) and PKIX-EE(1) need a trust store certledger deliberately lacks, and stay
+  unauthenticated.
+
+Trust model I10 is kept in substance: `pkix` is the portfolio's own code, tested in its own repository, and no
+third-party library decides an outcome. The owner may narrow any of these uses; each sits behind one module.

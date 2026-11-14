@@ -1,4 +1,4 @@
-"""Read a `pkgtrust.hosts/1` file and write `certledger.host-evidence/1` for an (empty) entry store.
+"""Read a `pkgtrust.hosts/1` file and write `certledger.host-evidence/2` for an (empty) entry store.
 
     python tools/host_evidence.py HOSTS.json --out OUT.json
 

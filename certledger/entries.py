@@ -72,6 +72,9 @@ __all__ = [
 
 BASIC_CONSTRAINTS_OID = (2, 5, 29, 19)
 SCT_LIST_OID = (1, 3, 6, 1, 4, 1, 11129, 2, 4, 2)
+# RFC 9162 section 7.1.2: the v2 transparency information extension, which carries v2 SCTs. Defined here
+# rather than imported from `transitem` so this module keeps no dependency on the v2 parser.
+TRANSPARENCY_INFORMATION_OID = (1, 3, 101, 75)
 
 
 class EntryConflict(CertLedgerError):
@@ -412,7 +415,7 @@ def _certificate_facts(
     for extension in parsed.extensions:
         if extension.oid == BASIC_CONSTRAINTS_OID:
             ca = _basic_constraints_ca(extension.value)
-        elif extension.oid == SCT_LIST_OID:
+        elif extension.oid in (SCT_LIST_OID, TRANSPARENCY_INFORMATION_OID):
             has_sct = True
     return hashlib.sha256(parsed.subject_public_key_info).digest(), ca, has_sct, None, strict
 

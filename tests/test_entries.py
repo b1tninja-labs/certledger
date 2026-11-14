@@ -502,3 +502,39 @@ def test_the_ampersand_certificate_is_read_with_der_spelling_and_a_ber_spelled_o
     assert parsed is not None
     assert strict is False
     assert failure is None
+
+
+def test_a_v2_transparency_information_extension_counts_as_sct_bearing() -> None:
+    """RFC 9162 section 7.1.2: 1.3.101.75 carries v2 SCTs, so a certificate with it is SCT-bearing like a v1 list.
+
+    Before 2026-11-14 only the v1 SCT list OID was recognised, and a certificate carrying v2 transparency
+    information read `has_sct_extension=False`.
+    """
+    import datetime
+
+    from conftest import make_ca
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+
+    from certledger import entries
+
+    ca_key, ca_cert = make_ca()
+    now = datetime.datetime(2026, 11, 14, tzinfo=datetime.UTC)
+    leaf = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(x509.oid.NameOID.COMMON_NAME, "v2.test")]))
+        .issuer_name(ca_cert.subject)
+        .public_key(ca_key.public_key())
+        .serial_number(7)
+        .not_valid_before(now)
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.UnrecognizedExtension(x509.ObjectIdentifier("1.3.101.75"), b"\x04\x00"),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    der = leaf.public_bytes(serialization.Encoding.DER)
+    assert entries._certificate_facts(der)[2] is True
+    plain = ca_cert.public_bytes(serialization.Encoding.DER)
+    assert entries._certificate_facts(plain)[2] is False

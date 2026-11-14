@@ -23,7 +23,7 @@ refusal it makes. When this file and `validate` disagree, `validate` is right an
 | Key | Type | Meaning |
 |---|---|---|
 | `schema` | string | exactly `certledger.host-chain/1` |
-| `limits` | non-empty list of strings | what the run did not do, stated as text a reader sees (peer-asserted, one handshake per host, the retention caps) |
+| `limits` | non-empty list of strings | what the run did not do, stated as text a reader sees (peer-asserted, one handshake per host, the retention caps, the SCT channels observed) |
 | `rows` | list of row objects | one per (host, port), sorted by host then port when `endpoint.document` writes them |
 
 Any other key is refused. Two rows for the same host and port are refused too. "The same" compares host names
@@ -55,7 +55,11 @@ Some rows also have these fields:
 | `tls_version` | string | the handshake completed. Required on `captured` |
 | `chain_length` | integer >= 1 | `captured` (must equal the number of certificates) and `limit` (required: the count that went past the cap). Never on any other status |
 | `certificates` | list | `captured` only, and never empty there |
-| `embedded_sct_log_ids` | list of 64-digit lowercase hex | `captured` only. Each is the log ID of one SCT embedded in the certificate at position 0. A list that is present but empty means the certificate had none. A missing field means the extension could not be read, which is not the same as "no SCTs" |
+| `embedded_sct_log_ids` | list of 64-digit lowercase hex | `captured` only. Each is the log ID of one SCT embedded in the certificate at position 0. A list that is present but empty means the certificate had no SCT *extension entries*: it says nothing about SCTs delivered by the TLS extension or an OCSP staple, which the observer never requests (see below). A missing field means the extension could not be read, which is not the same as "no SCTs". The log IDs are listed, not validated |
+
+## SCT channels
+
+A server can deliver SCTs three ways (RFC 6962 section 3.3 paragraph 1): embedded in the certificate, in the `signed_certificate_timestamp` TLS extension, or in a stapled OCSP response; RFC 9162 adds `transparency_info`. Only the first needs nothing from the client. The observer's ClientHello requests none of the others, so a server must not send them (RFC 6962 section 3.3.1 paragraph 3, RFC 6066 section 8 paragraph 16, RFC 9846 section 4.5.1 paragraph 6), and a row says nothing about them. RFC 9162 section 8.1.6 paragraph 2 forbids evaluating CT compliance from such a handshake, so no row or consumer may call a host compliant or non-compliant from this artifact. The `limits` list states this; `certledger/sctchannels.py` derives it from the ClientHello actually sent.
 
 ## Statuses
 
@@ -95,7 +99,8 @@ from TEST-NET-1. Nothing in this example was observed from a real host.
   "limits": [
     "peer-asserted: the chain is what the peer presented, with verification off and no trust store loaded",
     "one handshake per host per run",
-    "at most 32 certificates of 1048576 octets each are retained; past that the row is `limit`"
+    "at most 32 certificates of 1048576 octets each are retained; past that the row is `limit`",
+    "SCTs: only the X.509 certificate-extension channel is observed; the ClientHello requests neither signed_certificate_timestamp(18), status_request(5) nor transparency_info(52), so a server must not send SCTs by those channels, their absence says nothing about the host, and no CT compliance is evaluated"
   ],
   "rows": [
     {

@@ -34,7 +34,9 @@ Rules the portfolio set, enforced here:
   `observe` and `ObservationRun` raise `ObservationError` before dialling rather than record a leaf-only chain.
 - **Embedded SCTs** (RFC 6962 section 3.3) of position 0 are listed by log ID, so a join with `ctspy.sct.verify_embedded`
   has what it needs. They are parsed from the certificate's DER structure by `ctspy.certscan`, and a failure
-  to parse is recorded as the absence of that field, not as "no SCTs".
+  to parse is recorded as the absence of that field, not as "no SCTs". Only this X.509 channel is observed:
+  the ClientHello requests no SCT by TLS extension or OCSP staple (`SCT_CHANNEL_LIMIT`, `sctchannels`), and
+  the listed SCTs are not validated here (`sctverify.verify_embedded` does that against pinned keys).
 
 Statuses: `captured`, `refused` (the connection was refused or the address check failed), `timeout`, `no_tls`
 (the peer answered but not with TLS), `skipped` (this process chose not to dial: a refused name, a budget),
@@ -71,6 +73,7 @@ __all__ = [
     "MAX_CERTIFICATES",
     "MAX_CERTIFICATE_BYTES",
     "SCHEMA",
+    "SCT_CHANNEL_LIMIT",
     "STATUSES",
     "EndpointObservation",
     "ObservationRun",
@@ -86,10 +89,20 @@ STATUSES = ("captured", "refused", "timeout", "no_tls", "skipped", "limit")
 MAX_CERTIFICATES = 32
 MAX_CERTIFICATE_BYTES = 1024 * 1024
 DEFAULT_TIMEOUT = 10.0
+# `cl.sct-channels` (certledger/sctchannels.py): the ClientHello `ssl` sends carries none of the three extensions
+# that request SCTs, so servers MUST NOT send them (RFC 6962 section 3.3.1 paragraph 3, RFC 6066 section 8
+# paragraph 16, RFC 9846 section 4.5.1 paragraph 6) and RFC 9162 section 8.1.6 paragraph 2 forbids evaluating
+# compliance. tests/test_sct_channels.py parses that ClientHello and keeps this sentence true.
+SCT_CHANNEL_LIMIT = (
+    "SCTs: only the X.509 certificate-extension channel is observed; the ClientHello requests neither "
+    "signed_certificate_timestamp(18), status_request(5) nor transparency_info(52), so a server must not "
+    "send SCTs by those channels, their absence says nothing about the host, and no CT compliance is evaluated"
+)
 LIMITS = (
     "peer-asserted: the chain is what the peer presented, with verification off and no trust store loaded",
     "one handshake per host per run",
     f"at most {MAX_CERTIFICATES} certificates of {MAX_CERTIFICATE_BYTES} octets each are retained; past that the row is `limit`",
+    SCT_CHANNEL_LIMIT,
 )
 
 Clock = Callable[[], datetime.datetime]

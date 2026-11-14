@@ -35,7 +35,7 @@ certificates all expired years ago is, under section 4.13, free to stop.
 | Logs answering `get-sth` | **23 of 26** |
 | The 3 retired logs | **all unreachable** — `Let's Encrypt Oak2026h2` and both "bogus placeholder" test logs refused the connection entirely |
 | Logs serving their own index 0 | **22 of 26** (the 23rd, TrustAsia HETU2027, answered `429` — rate limited) |
-| `get-anchors` | **served by nobody.** RFC 9162 section 5.7 defines `GET <base>/ct/v2/get-anchors`; Cloudflare answers **403** and Google **404** on that v2 path, and every v1 path 404s. **RFC 6962 has no such message at all** |
+| `get-anchors` | **served by nobody.** RFC 9162 section 5.7 defines `GET <base>/ct/v2/get-anchors`; Cloudflare answers **403** and Google **404** on that v2 path, and every v1 path 404s. RFC 6962 section 4.7 does define the v1 equivalent, `GET <base>/ct/v1/get-roots`; whether `get-roots` was among the v1 paths probed is not recorded |
 
 Two conclusions follow, and they point in opposite directions:
 
@@ -45,7 +45,7 @@ Two conclusions follow, and they point in opposite directions:
   sample, so not a rate — but it is the direct measurement of the window, and it is small.
 
 Also worth naming: **there is no search-by-issuer message in the API.** RFC 9162 section 5 offers submit,
-`get-sth`, consistency proof, inclusion by leaf hash, `get-entries`, and the v2-only anchors. Combined with the
+`get-sth`, consistency proof, inclusion by leaf hash, inclusion plus STH plus consistency by leaf hash (section 5.5), `get-entries`, and the trust anchors (section 5.7; v1's `get-roots`, RFC 6962 section 4.7). Combined with the
 possession-not-membership property recorded in `INCIDENT-CT-FORENSICS.md`, that means the goal set can only be
 built by **reading everything and filtering afterwards**. There is no shortcut query.
 
@@ -526,7 +526,7 @@ fixtures under `ctspy/tests/fixtures/`, with the zero, the refusal, and the non-
   code-signing CAs, which is exactly this hole.
 
 "Every globally trusted CA" needs a source too, and it cannot be the logs: **`get-anchors` is served by nobody**
-and RFC 6962 defines no equivalent, so the anchor set must come from the store catalogs `trustatlas` is designed
+and RFC 6962's v1 equivalent, `get-roots` (section 4.7), returns an unsigned list just as section 5.7's does (RFC 9162 section 5.7: "This data is not signed"), so the anchor set must come from the store catalogs `trustatlas` is designed
 to build. The two projects close a loop — `trustatlas` defines the scope, this collects the population, and SPKI
 SHA-256 is the join between them.
 

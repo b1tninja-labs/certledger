@@ -120,7 +120,7 @@ it defeats and, more importantly, what it does not.
 
 Pin each log's public key out of band. Verify every STH and checkpoint signature.
 Persist the last accepted STH per log and require growth with a valid consistency
-proof (RFC 9162 section 2.1.1). Verify inclusion proofs for entries we publish. Keep
+proof (RFC 9162 section 2.1.4; verification in section 2.1.4.2). Verify inclusion proofs for entries we publish. Keep
 raw DER and verify against those bytes. Diff replicas acquired over different paths.
 
 - **Defeats:** A3's forgery, staleness and equivocation (given a second replica);
@@ -355,8 +355,9 @@ Written down because a trust model with quiet assumptions is worse than a short 
   2012-08 and carries no verified errata with one on file. **6698 is not
   self-contained**: it is updated by RFC 7218, RFC 7671 and RFC 8749, so an L2
   implementation built from 6698 alone would get the certificate-usage and matching
-  semantics wrong. Those three updates have been identified but not yet read here,
-  and the erratum on 6698 has not been opened.
+  semantics wrong. RFC 7671 and RFC 8749 are now read and cited where the code relies on
+  them (`docs/rfc-map.md`); RFC 7218 only adds acronyms and is not read in full. The one
+  erratum on 6698 (eid 3594) is rejected.
 - **Witness quorums are not standardised.** RFC 6962 defines Monitor (section 5.3) and
   Auditor (section 5.4) roles and treats absence from monitors' copies as the
   misbehaviour signal, but witness aggregation lives in later drafts. Do not describe

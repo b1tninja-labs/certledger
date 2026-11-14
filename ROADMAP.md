@@ -57,7 +57,7 @@ naming what a v1 log actually sends. Verify against the record rather than memor
 | `cl.inclusion-erratum` | RFC 9162 section 2.1.3.2, erratum 8670 (held for document update) | [x] | `certledger/heads.py` | `tests/test_tree_heads.py::test_inclusion_even_case_terminates_with_fn_odd` (every size 1-130, every index, against `ctspy.merkle`; the printed and the corrected shift loop agree on every path, and the `fn == 0` exit is never taken); `test_inclusion_refuses_a_path_of_the_wrong_length_or_for_another_index` | phase 1 hardening, done 2026-11-13 |
 | `cl.tlsa-match` | RFC 6698 sections 2.1 and 4.1 as updated by RFC 7671 sections 5, 9 (usages 0-3, selectors 0-1, matching 0-2; digest agility) | [x] | `certledger/dane.py` | `tests/test_dane.py::test_matching_types_and_selectors_over_a_presented_chain` (pure function, no DNS, no PKIX; expected digests from `cryptography`'s own DER and SPKI) | `cl.dane` part 1, done 2026-11-13 |
 | `cl.der-finding` | asn1core `der_violations` (asn1core commit 2014676, 2026-11-13): report DER violations as data instead of raising | [x] | `certledger/entries.py` (`DerFinding`, `EntryRecord.der_findings`) | `tests/test_entries.py::test_the_strict_failure_is_recorded_by_rule_name` | done 2026-11-13 |
-| `cl.reconcile-242m` | measurement | [ ] | `ROADMAP.md` "Known costs" | the figure is re-measured from signed heads, or deleted | open since 2026-11-05 |
+| `cl.reconcile-242m` | measurement | [x] | `ROADMAP.md` "Known costs", `PLAN.md`, `TRUST-MODEL.md` section 11, `certledger/walk.py` | the unsourced 242 million (first in e3b445b, with no log or head named) is deleted, and the figures are restated from signed heads in `tests/fixtures`: Xenon2026h2 3,024,195,456 at 2026-11-06T13:02:46Z (`production-sth.json`, verified offline under `log-pins.toml`) and Xenon2027h1 750,513,740 at 2026-11-06T19:45:53Z (`midwindow-corpus.json`, key held inline). Not resolved: `production-sth.json` says `fetched_utc` 2026-11-05T20:40:00Z while both its heads are timestamped 2026-11-06 | done 2026-11-14 (a81b4e6) |
 
 Nineteen obligations, thirteen closed with a named test, six waiting on something named beside them. The
 table used to read "18" while carrying nineteen rows, which is the sort of error a count kept in prose rather
@@ -161,7 +161,7 @@ New open rows from this pass:
 | `cl.der-finding-lenient-values` | asn1core `lenient_values` (value rules bent, spelling rules kept) | [x] | `certledger/entries.py` (`_parse_lenient`: strict DER, then DER with `lenient_values=True`, then BER) | `tests/test_entries.py::test_the_ampersand_certificate_is_read_with_der_spelling_and_a_ber_spelled_one_falls_through` (a spy on `parse_certificate` shows the ampersand certificate never reaches the BER read; a corpus certificate with its outer length spelled in one more octet fails both DER reads and is read by BER). `_split_certificate` still tries DER then BER only; it slices and does not read values, so it needed no change | follow-up |
 | `cl.dane-position-zero` | RFC 6698 section 2.1.1 (usage 0 "a CA certificate", usage 2 "a certificate"), RFC 7671 section 5.2 paragraph 1 ("2 0 0" records publishing the server certificate in full); read through rfclib 2026-11-13, errata 3594 (rejected) does not touch it | [x] | `certledger/dane.py` (`trust_anchor_matches`), `certledger/entries.py` (`certificate_ca_flag`) | decided by the RFC text, not by `pkix` (whose path walk this does not call): usage 2 may anchor at position 0, usage 0 only when that certificate asserts cA; usages 1 and 3 anchor nothing. `tests/test_dane.py::test_usage_2_may_anchor_at_position_zero_because_rfc_7671_lets_a_record_publish_the_server_certificate`, `::test_usage_0_may_not_anchor_at_a_position_zero_that_is_not_a_ca` (no basicConstraints, and cA=FALSE), `::test_usage_0_may_anchor_at_position_zero_when_that_certificate_asserts_ca`, `::test_matches_deeper_in_the_chain_anchor_and_end_entity_usages_anchor_nothing`. Neither RFC states the rule in one sentence: the decision is a reading, recorded in the `dane.py` docstring, and the owner may overrule it | done 2026-11-13 |
 | `cl.dane-topmost-signed-by` | RFC 7671 section 5.2.3 paragraph 10 (counting the list items of the section's second paragraph): with a "2 1 0" record and no chain element matching, RECOMMENDED to accept a chain whose topmost certificate is signed by that key and unexpired. RFC 7671 has no erratum; RFC 6698's 3594 is rejected and not on this rule | [x] | `certledger/dane.py` (`topmost_signed_by`, `TopmostStatus`; signature by `pkix.validity.check_signature_with_spki` over the stored tbs octets, validity by `pkix.validity.check_validity` at the caller's `at`; `pkix` is a sibling dependency, justified in `docs/strategy.md`) | `tests/test_dane_topmost.py::test_a_chain_topped_by_a_certificate_the_record_key_signed_is_eligible`, `::test_a_chain_topped_by_a_certificate_another_key_signed_is_not_eligible`, `::test_an_expired_or_not_yet_valid_topmost_certificate_is_not_eligible`, `::test_it_does_not_apply_when_a_chain_element_already_matches_a_dane_ta_record`, `::test_a_signature_over_altered_stored_bytes_is_not_eligible`, `::test_a_signature_the_policy_refuses_to_verify_is_unsupported_not_forged`. Answers the two checks and the precondition only; the rest of the chain and the leaf name check stay the path builder's, and the trust-anchor question stays the owner's | done 2026-11-13 |
-| `cl.tls-observe-driver` | PORTFOLIO.md section 9 item 15 | [ ] | `tools/` (not written) | a driver that reads `pkgtrust.hosts/1`, runs `ObservationRun` and writes `certledger.host-chain/1`; it must not run without the owner naming the vantage and the host list (to be written) | with `cl.tls-observe-live` |
+| `cl.tls-observe-driver` | `pkgtrust.hosts/1` in, `certledger.host-chain/1` out (`docs/host-chain-1.md`); PORTFOLIO.md section 9 item 15: one TLS handshake per host per run | [x] | `tools/tls_observe.py` | `tests/test_tls_observe_driver.py::test_the_driver_refuses_to_run_without_a_named_vantage_and_host_list` (also pins one handshake for a duplicate host, a written artifact that passes `endpoint.validate` and is byte-stable, and a malformed host list refused without a traceback; all against 127.0.0.1 listeners, the capture tests skipped where `get_unverified_chain` is absent). The driver has no default vantage or host list and dials nothing without both. IP literals in the host list are dialled; names pkgtrust rejected become `skipped` rows. A live run is still the owner's: `cl.tls-observe-live` | done 2026-11-14 (ea952cb) |
 
 ## The pkgtrust host-measurement contract
 
@@ -248,7 +248,7 @@ monitor can prove anything about.
 
 The CA graph over the same prefix draws 236 edges from 4 issuing keys, and **8 entries claim `cA=TRUE`** -
 3.4% of the sample. That is one data point against PLAN.md's unmeasured Tier A cardinality, and nowhere near
-an estimate for a 242-million-entry half-year.
+an estimate for a half-year log whose signed head counts 750,513,740 entries (Xenon2027h1, 2026-11-06).
 
 `cl.walk-budget` closed the same phase as a mechanism, and its content is three refusals rather than a loop.
 A **short page is a cap, not the end of the tree**: Google answers 32 entries however many are requested
@@ -381,11 +381,13 @@ percent-encoded in the query string, because the `+` in one of the two arrived a
 
 ## Known costs
 
-One half-year Google log held about 242 million entries when measured on 2026-11-05, so
-entries and certificates are different counts by design. **That 242 million does not reconcile with the heads
-signed today** - Xenon2027h1 reports 751,798,397 and Argon2027h1 900,273,683 - and the difference is not
-explained here, only flagged: `HARVEST-PLAN.md` treats `tree_size` as leaves because that is what it is, and if
-the 242 million measured something else, the sentence above should say so. Per-log rate limits and whether public
+Google's half-year Xenon2026h2 signed `tree_size` 3,024,195,456 at 2026-11-06T13:02:46Z
+(`tests/fixtures/production-sth.json`, signature verified offline under the key in `tests/fixtures/log-pins.toml`),
+and Xenon2027h1 signed 750,513,740 at 2026-11-06T19:45:53Z (`tests/fixtures/midwindow-corpus.json`), so entries and
+certificates are different counts by design. Later heads not kept in the repository read Xenon2027h1 751,798,397
+and Argon2027h1 900,273,683. An earlier "about 242 million" figure had no head, log or tree_size behind it (it
+first appears in the initial commit, e3b445b) and was deleted rather than reconciled (`cl.reconcile-242m`).
+Per-log rate limits and whether public
 archives
 cover every currently usable log remain unmeasured; each is a phase-2 blocker rather than a footnote, and
 `TRUST-MODEL.md` section 11 tracks them. The cardinality of the `cA=TRUE` layer is no longer one of them, and
@@ -488,8 +490,8 @@ were closed anyway.
   unrepresented is the *span* rather than the kind: one 64-entry slice at the midpoint and a 236-entry prefix
   say nothing about the hundreds of millions of positions between them, and that is a choice about capture
   size, not a limit the deployment imposes.
-- **A persistent entry store.** `EntryStore` is in-process and fine at 236 entries, and wrong at the 242
-  million a half-year log holds. Persisting it is a real decision about retention and about what may be
+- **A persistent entry store.** `EntryStore` is in-process and fine at 236 entries, and wrong at the 750
+  million and more a half-year log holds (Xenon2027h1's signed head, 2026-11-06). Persisting it is a real decision about retention and about what may be
   republished, so it waits for `cl.aup-review` rather than guessing at storage technology now.
 - **SCT-aware deduplication.** SCT parsing lives in `ctspy`, and folding two spellings of one issuance
   together needs an entry carrying an SCT list *and* a twin logged under the other spelling. The middle windows

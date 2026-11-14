@@ -1,6 +1,7 @@
 """Which log signing keys this deployment trusts, and refusing the ones it does not.
 
-`cl.key-pins` (RFC 9162 section 4.1 "Public Key", section 4.4 "Log ID"). This file exists to make one
+`cl.key-pins` (RFC 9162 section 4.1 "Public Key"; the v1 key_id of RFC 6962 section 3.2 paragraph 7; the
+v2 Log ID of RFC 9162 section 4.4). This file exists to make one
 rule unavoidable: **authenticity comes only from a log signature over a pinned key** (trust model I2).
 Not from a valid TLS chain, not from HTTP 200, and not from a key the response happened to carry.
 
@@ -12,9 +13,18 @@ it was talking to - from configuration, never from the response - and the lookup
 implementation that inferred the log from the artifact would let an attacker choose whose key the
 verification used, which is adversary A7 in one line of code.
 
-**The log ID is a hash of the key, not a label.** Section 4.4: it is SHA-256 over the DER
-`SubjectPublicKeyInfo`. That is checked on load, so a pin whose `log_id` does not match its `key` is
-refused at startup instead of producing "signature valid, wrong log" at three in the morning.
+**The v1 log ID is a hash of the key, not a label.** RFC 6962 section 3.2 paragraph 7: `key_id` is
+SHA-256 over the DER `SubjectPublicKeyInfo`. That is checked on load, so a pin whose `log_id` does not
+match its `key` is refused at startup instead of producing "signature valid, wrong log" at three in
+the morning.
+
+**The v2 Log ID is an OID, not a hash.** RFC 9162 section 4.4 paragraphs 1-4 and section 4.10
+paragraphs 3-4: `SignedTreeHeadDataV2.log_id` is the DER encoding of the log's OBJECT IDENTIFIER
+without its tag and length, `opaque LogID<2..127>`. A pin carries it as the optional `log_oid` field,
+written in dotted decimal (`log_oid = "1.3.6.1.4.1.11129.2.5.99"`) and encoded here to those content
+octets with asn1core. A v2 STH is matched on that value and never on the key hash; a pin without a
+`log_oid` refuses every v2 STH. The OID is never inferred from the artifact - the caller's
+configuration decides which log, never the response (A7).
 """
 
 from __future__ import annotations
@@ -27,7 +37,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-from asn1core import spki_sha256
+from asn1core import Asn1Error, check_oid, encode_oid, parse_oid_string, spki_sha256
 from ctspy.ecdsa import EcdsaKey, SignatureDecodeError
 from ctspy.errors import VerificationError
 from ctspy.sth import SignedTreeHeadV1, SignedTreeHeadV2
@@ -69,6 +79,8 @@ class LogPin:
     source: str
     decided_by: str
     reviewed_by: str
+    log_oid: bytes | None = None
+    """The v2 Log ID (RFC 9162 section 4.4): OID content octets, or None when no v2 identity is pinned."""
 
     @property
     def spki_sha256(self) -> str:
@@ -108,6 +120,7 @@ class KeyRing:
 
         pins: list[LogPin] = []
         identities: set[str] = set()
+        oids: set[bytes] = set()
         descriptions: set[str] = set()
         for index, entry in enumerate(entries):
             if not isinstance(entry, dict):
@@ -119,9 +132,16 @@ class KeyRing:
                     "attribute is a pin nobody can revoke"
                 )
             pin = _build(path, index, entry)
-            if pin.log_id.hex() in identities or pin.description in descriptions:
+            if (
+                pin.log_id.hex() in identities
+                or pin.description in descriptions
+                or (pin.log_oid is not None and pin.log_oid in oids)
+            ):
+                # Section 4.4 paragraph 1: a log's OID "MUST NOT be used to identify any other log".
                 raise PinProblem(f"{path}: log #{index} duplicates an earlier entry")
             identities.add(pin.log_id.hex())
+            if pin.log_oid is not None:
+                oids.add(pin.log_oid)
             descriptions.add(pin.description)
             pins.append(pin)
         return KeyRing(pins=tuple(pins), source=str(path))
@@ -162,8 +182,9 @@ def _build(path: Path, index: int, entry: dict[str, object]) -> LogPin:
     if actual != declared_id:
         raise PinProblem(
             f"{path}: log #{index} declares log_id {declared_id.hex()} but its key hashes to "
-            f"{actual.hex()}; section 4.4 says the ID is SHA-256 over the DER SPKI"
+            f"{actual.hex()}; RFC 6962 section 3.2 says the ID is SHA-256 over the DER SPKI"
         )
+    log_oid = _log_oid(path, index, entry.get("log_oid"))
     added = entry["added"]
     if not isinstance(added, datetime.date):
         raise PinProblem(f"{path}: log #{index} added must be a date, not {added!r}")
@@ -181,21 +202,57 @@ def _build(path: Path, index: int, entry: dict[str, object]) -> LogPin:
         source=str(entry["source"]),
         decided_by=str(entry["decided_by"]),
         reviewed_by=str(entry["reviewed_by"]),
+        log_oid=log_oid,
     )
+
+
+def _log_oid(path: Path, index: int, value: object) -> bytes | None:
+    """Encode a pin's dotted-decimal `log_oid` to the RFC 9162 section 4.4 LogID content octets.
+
+    Absent means no v2 identity is pinned, which is not an error: it only means v2 STHs are refused
+    for this origin. Present but unusable is an error, found at load rather than at verification.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise PinProblem(f"{path}: log #{index} log_oid must be a dotted-decimal string")
+    try:
+        content = encode_oid(parse_oid_string(value))
+        check_oid(content)  # the round trip is the well-formedness proof, not the parse alone
+    except (ValueError, TypeError, Asn1Error) as exc:
+        raise PinProblem(
+            f"{path}: log #{index} log_oid {value!r} is not a valid OID: {exc}"
+        ) from exc
+    # Section 4.4 paragraph 2, `opaque LogID<2..127>`, and paragraph 4: no longer than 127 octets.
+    if not 2 <= len(content) <= 127:
+        raise PinProblem(
+            f"{path}: log #{index} log_oid {value!r} encodes to {len(content)} octets; RFC 9162 "
+            "section 4.4 requires LogID<2..127>"
+        )
+    return content
 
 
 def verify_sth(sth: SignedTreeHeadV1 | SignedTreeHeadV2, ring: KeyRing, *, origin: str) -> LogPin:
     """Verify an STH against the key pinned for `origin`, and return the pin that accepted it.
 
-    v2 artifacts name their own log, so the pin chosen by URL and the pin named by the artifact have
-    to be the same object. A mismatch is refused rather than reconciled: two sources disagreeing
-    about who signed is the finding, not an obstacle to answering.
+    The pin is chosen by `origin`, from the caller's configuration, never from the artifact (A7).
+    v2 artifacts also name their own log, as an OID (RFC 9162 section 4.4, section 4.10 paragraph 4),
+    so the OID the artifact names and the `log_oid` pinned for that URL have to be the same value. A
+    mismatch is refused rather than reconciled: two sources disagreeing about who signed is the
+    finding, not an obstacle to answering. The v2 `log_id` is never compared with the v1 key hash, and
+    a pin with no `log_oid` refuses a v2 STH outright rather than guessing one.
     """
     pin = ring.for_origin(origin)
-    if isinstance(sth, SignedTreeHeadV2) and sth.log_id != pin.log_id:
-        raise VerificationError(
-            f"{origin}: the STH names log {sth.log_id.hex()} but the pin for that URL is "
-            f"{pin.log_id.hex()} ({pin.description})"
-        )
+    if isinstance(sth, SignedTreeHeadV2):
+        if pin.log_oid is None:
+            raise VerificationError(
+                f"{origin}: no v2 Log ID (log_oid, RFC 9162 section 4.4) is pinned for that origin "
+                f"({pin.description}); a v2 STH is refused rather than matched on the key hash"
+            )
+        if sth.log_id != pin.log_oid:
+            raise VerificationError(
+                f"{origin}: the STH names log {sth.log_id.hex()} but the log_oid pinned for that "
+                f"URL is {pin.log_oid.hex()} ({pin.description})"
+            )
     ctspy_verify(sth, pin.key())
     return pin

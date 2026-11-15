@@ -38,7 +38,8 @@ The owner asked for the gaps against the standards to be closed "based on the st
 Several of them are certificate arithmetic the portfolio already keeps in one place, so certledger now calls `pkix`
 for more than one row. Each use answers a question about bytes; none chooses what to trust:
 
-- `cl.attribution`: `pkix.validity.check_signed_data` and `pkix.chain.may_issue`. Did this certificate's key sign that
+- `cl.attribution`, `cl.attribution-chain-links`: `pkix.validity.check_signature_with_spki` (lenient on value defects since
+  pkix ea70feb; `check_signed_data` only for a certificate that frames as BER alone) and `pkix.chain.may_issue`. Did this certificate's key sign that
   entry's stored TBS, and may a Precertificate Signing Certificate issue.
 - `cl.sct-issuer-by-signature`, `cl.sct-verify`: `pkix.validity.check_signature_with_spki`, to pick the issuer by signature
   rather than by chain position.

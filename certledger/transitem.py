@@ -30,6 +30,12 @@ What is here, each with the paragraph it implements:
   precertificate is made, so v1 logs signed over them.
 - **Inclusion and consistency proofs** (RFC9162§4.12¶2, RFC9162§4.11¶2), verified through `ctspy.merkle`.
   A leaf is HASH(0x00 || TransItem) of an entry item (RFC9162§4.7¶1).
+- **Merkle tree leaves** (`cl.v2-leaf`, RFC9162§4.7¶1-¶2): `parse_leaf_v2` reads the `log_entry` of a v2
+  get-entries response as a TransItem of type x509_entry_v2 or precert_entry_v2 over a
+  `TimestampedCertificateEntryDataV2`, and hashes the exact octets served, HASH(0x00 || TransItem)
+  (RFC9162§2.1.1¶5), whatever they turn out to be. A v1 leaf (the reserved_rfc6962 code points of
+  RFC9162§4.5¶2) or a non-entry v2 item is a finding, because RFC9162§5.6¶3 says all leaves MUST be v2; an
+  unknown type is opaque and *not* a finding, because the same paragraph forbids construing one as an error.
 
 Verification answers are data: `True` verified, `False` refuted, `None` not decidable with what the caller
 supplied (RFC9162§8.1.3¶3 - without the log's parameters an SCT cannot be validated, which is not the same as
@@ -65,6 +71,7 @@ __all__ = [
     "CertificateEntryV2",
     "ConsistencyProofV2",
     "InclusionProofV2",
+    "LeafV2",
     "ProofCheck",
     "SctV2",
     "SctV2Check",
@@ -75,6 +82,7 @@ __all__ = [
     "certificate_transparency_information",
     "encode_transitem",
     "encode_transitem_list",
+    "parse_leaf_v2",
     "parse_transitem",
     "parse_transitem_list",
     "parse_transparency_information",
@@ -106,6 +114,9 @@ TYPE_NAMES = {
 }
 SCT_TYPES = frozenset({X509_SCT_V2, PRECERT_SCT_V2})
 ENTRY_TYPES = frozenset({X509_ENTRY_V2, PRECERT_ENTRY_V2})
+# RFC9162§4.5¶2: reserved_rfc6962(0x0000..0x00FF). A v1 MerkleTreeLeaf opens with Version v1(0) and
+# MerkleLeafType timestamped_entry(0), so read as a TransItem it lands here.
+RESERVED_RFC6962 = range(0x0000, 0x0100)
 # RFC9162§8.1.3¶2: the entry type is chosen "depending on the SCT's TransItem type".
 _ENTRY_FOR_SCT = {X509_SCT_V2: X509_ENTRY_V2, PRECERT_SCT_V2: PRECERT_ENTRY_V2}
 
@@ -665,3 +676,70 @@ def verify_consistency_v2(
     except merkle.ProofFormatError as exc:
         return ProofCheck(False, str(exc))
     return ProofCheck(ok, "older tree is a prefix" if ok else "proof does not fold to both roots")
+
+
+# --- Merkle tree leaves -------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LeafV2:
+    """One leaf of a v2 log's tree: the octets served, their leaf hash, and what they turned out to be.
+
+    `leaf_hash` is HASH(0x00 || raw) (RFC9162§4.7¶1, §2.1.1¶5) over the exact bytes, never over a
+    re-encoding, and it is computed for every leaf: RFC9162§5.6¶3 lets a client verify the tree "by
+    treating unrecognized leaves as opaque input to the tree", so no leaf is dropped from the hash.
+
+    `kind` is one of `x509_entry_v2`, `precert_entry_v2`, `malformed` (an entry type whose body does not
+    parse), `v1` (a reserved_rfc6962 code point, RFC9162§4.5¶2), `not-entry` (a v2 type that is not an
+    entry, RFC9162§4.7¶1), `unframed` (under two bytes) or `opaque` (any other type). `finding` is set for
+    every kind the specification forbids and is None for an entry and for an opaque unknown type.
+    """
+
+    raw: bytes
+    item: TransItem
+    leaf_hash: bytes
+    kind: str
+    finding: str | None
+
+    @property
+    def entry(self) -> CertificateEntryV2 | None:
+        body = self.item.body
+        return body if isinstance(body, CertificateEntryV2) else None
+
+
+def parse_leaf_v2(data: bytes) -> LeafV2:
+    """Classify a served `log_entry` (RFC9162§5.6¶2) and hash it. Never raises."""
+    item = parse_transitem(data)
+    leaf_hash = merkle.leaf_hash(data)
+    kind_code = item.versioned_type
+    if kind_code is None:
+        return LeafV2(data, item, leaf_hash, "unframed", f"leaf is {item.defect}")
+    if kind_code in ENTRY_TYPES:
+        if item.body is None:
+            return LeafV2(
+                data,
+                item,
+                leaf_hash,
+                "malformed",
+                f"{item.name} whose TimestampedCertificateEntryDataV2 (RFC9162§4.7¶2) does not "
+                f"parse: {item.defect}",
+            )
+        return LeafV2(data, item, leaf_hash, item.name, None)
+    if kind_code in RESERVED_RFC6962:
+        return LeafV2(
+            data,
+            item,
+            leaf_hash,
+            "v1",
+            f"leaf type 0x{kind_code:04x} is reserved_rfc6962 (a v1 leaf); RFC9162§5.6¶3: all leaves MUST "
+            "be v2",
+        )
+    if item.known:
+        return LeafV2(
+            data,
+            item,
+            leaf_hash,
+            "not-entry",
+            f"leaf is a {item.name}, not x509_entry_v2 or precert_entry_v2 (RFC9162§4.7¶1, §5.6¶2)",
+        )
+    return LeafV2(data, item, leaf_hash, "opaque", None)

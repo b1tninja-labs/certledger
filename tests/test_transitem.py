@@ -41,6 +41,7 @@ from certledger.transitem import (
     certificate_transparency_information,
     encode_transitem,
     encode_transitem_list,
+    parse_leaf_v2,
     parse_transitem,
     parse_transitem_list,
     parse_transparency_information,
@@ -570,3 +571,38 @@ def test_the_ocsp_single_extension_form_is_read(world: World) -> None:
             _tlv(0x30, cert_id + b"\x80\x00" + this_update + _tlv(0xA1, _tlv(0x30, flat)))
         )
     assert caught.value.rule == "7.1-double-wrap"
+
+
+def test_a_v2_leaf_is_hashed_over_its_exact_transitem_and_classified() -> None:
+    """RFC9162§4.7¶1-¶2: a leaf is HASH(0x00 || TransItem) of an x509_entry_v2 or precert_entry_v2 over a
+    TimestampedCertificateEntryDataV2. RFC9162§5.6¶3: a v1 or non-entry leaf is a finding, an unknown type
+    is opaque and not one, and every leaf is hashed as served.
+    """
+    entry = CertificateEntryV2(V2_TIMESTAMP, hashlib.sha256(b"issuer spki").digest(), b"\x30\x00")
+    for kind, name in ((X509_ENTRY_V2, "x509_entry_v2"), (PRECERT_ENTRY_V2, "precert_entry_v2")):
+        raw = encode_transitem(kind, entry.transcript())
+        leaf = parse_leaf_v2(raw)
+        assert leaf.kind == name
+        assert leaf.finding is None
+        assert leaf.entry == entry
+        assert leaf.leaf_hash == merkle.leaf_hash(raw) == hashlib.sha256(b"\x00" + raw).digest()
+
+    # A v1 MerkleTreeLeaf (Version v1(0), timestamped_entry(0)) lands in reserved_rfc6962 (RFC9162§4.5¶2).
+    v1 = b"\x00\x00" + V1_TIMESTAMP.to_bytes(8, "big") + b"\x00\x00\x00\x00\x02\x30\x00\x00\x00"
+    assert parse_leaf_v2(v1).kind == "v1"
+    assert "MUST be v2" in (parse_leaf_v2(v1).finding or "")
+    assert parse_leaf_v2(v1).leaf_hash == merkle.leaf_hash(v1)
+
+    sct = encode_transitem(X509_SCT_V2, SctV2(V2_LOG_ID, 1, NO_EXTENSIONS, b"\x30").transcript())
+    assert parse_leaf_v2(sct).kind == "not-entry"
+    assert parse_leaf_v2(sct).finding
+
+    for raw in (b"\x01\x07\xab", b"\xe0\x00", b"\xff\xff\x01"):
+        unknown = parse_leaf_v2(raw)
+        assert (unknown.kind, unknown.finding, unknown.entry) == ("opaque", None, None)
+        assert unknown.leaf_hash == merkle.leaf_hash(raw)
+
+    broken = parse_leaf_v2(encode_transitem(X509_ENTRY_V2, b"\x00"))
+    assert broken.kind == "malformed"
+    assert broken.finding
+    assert parse_leaf_v2(b"\x01").kind == "unframed"

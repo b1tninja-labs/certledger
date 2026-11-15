@@ -26,7 +26,14 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID, ObjectIdentifier
 
-from certledger.attribution import Finding, Proof, Verdict, attribute, attribute_bytes
+from certledger.attribution import (
+    Finding,
+    LinkStatus,
+    Proof,
+    Verdict,
+    attribute,
+    attribute_bytes,
+)
 from certledger.entries import EntryRecord
 
 PSC_EKU = ObjectIdentifier("1.3.6.1.4.1.11129.2.4.4")
@@ -313,12 +320,117 @@ def test_an_unparseable_chain_head_is_unknown() -> None:
     assert result.findings == ()
 
 
+def test_every_link_of_a_good_chain_verifies() -> None:
+    """RFC6962§3.1¶15: "Each following certificate MUST directly certify the one preceding it"."""
+    root_key, root = make_ca()
+    mid_key, mid = make_intermediate(root_key, root, "intermediate")
+    _, leaf = make_leaf(mid_key, mid)
+
+    result = attribute_bytes(*x509_entry(_der(leaf), [_der(mid), _der(root)]))
+
+    assert result.verdict is Verdict.ATTRIBUTED
+    assert [(link.index, link.status) for link in result.chain_links] == [(0, LinkStatus.VERIFIED)]
+    assert result.link_findings == ()
+
+
+def test_a_broken_link_deeper_in_the_chain_is_a_finding_with_its_index() -> None:
+    """RFC6962§3.1¶15, ¶17 and RFC9162§11.3¶1: chain[2] does not certify chain[1], so link 1 is broken.
+
+    The entry is still attributed to chain[0], whose key verifies it (RFC9162§5.6¶6): the broken link is reported
+    beside the verdict, in `chain_links`, and never decides it.
+    """
+    _, root = make_ca()
+    stranger_key, stranger = make_ca()
+    upper_key, upper = make_intermediate(stranger_key, stranger, "upper")  # not certified by root
+    lower_key, lower = make_intermediate(upper_key, upper, "lower")
+    _, leaf = make_leaf(lower_key, lower)
+
+    result = attribute_bytes(*x509_entry(_der(leaf), [_der(lower), _der(upper), _der(root)]))
+
+    assert result.verdict is Verdict.ATTRIBUTED
+    assert result.issuer_spki_sha256 == _spki_sha256(lower)
+    assert result.findings == ()
+    assert [(link.index, link.status) for link in result.chain_links] == [
+        (0, LinkStatus.VERIFIED),
+        (1, LinkStatus.BROKEN),
+    ]
+    assert result.link_findings == ((1, Finding.CHAIN_LINK_BROKEN),)
+    assert "chain[2]'s key does not verify chain[1]" in result.chain_links[1].reason
+    assert "broken-links=1" in result.summary()
+
+
+def test_an_unverifiable_link_is_unknown_never_broken() -> None:
+    """A link whose issuer no reader can frame, or whose key the policy declines, says nothing either way."""
+    root_key, root = make_ca()
+    mid_key, mid = make_intermediate(root_key, root, "intermediate")
+    _, leaf = make_leaf(mid_key, mid)
+
+    result = attribute_bytes(*x509_entry(_der(leaf), [_der(mid), b"\x30\x03\x02\x01\x00"]))
+
+    assert result.verdict is Verdict.ATTRIBUTED
+    assert [(link.index, link.status) for link in result.chain_links] == [(0, LinkStatus.UNKNOWN)]
+    assert result.link_findings == ()
+    assert "chain[1] could not be framed" in result.chain_links[0].reason
+
+
+def test_a_psc_heading_an_x509_entry_is_a_finding() -> None:
+    """RFC6962§3.1¶2: a Precertificate Signing Certificate signs precertificates, never a final certificate."""
+    ca_key, ca = make_ca()
+    psc_key, psc = make_intermediate(ca_key, ca, "psc", psc_eku=True)
+    _, leaf = make_leaf(psc_key, psc)
+
+    result = attribute_bytes(*x509_entry(_der(leaf), [_der(psc), _der(ca)]))
+
+    assert result.verdict is Verdict.REFUTED
+    assert result.findings == (Finding.PSC_HEADS_X509_ENTRY,)
+    assert Proof.SIGNATURE in result.proofs  # the PSC's key did sign it; that is the misuse
+    assert result.claimed_issuer == _spki_sha256(psc)
+    assert [link.status for link in result.chain_links] == [LinkStatus.VERIFIED]
+
+
+def test_a_certificate_framed_only_as_ber_still_verifies_over_its_stored_octets() -> None:
+    """Trust model I3: the signature covers the TBS octets the log stored, whatever their spelling.
+
+    The TBSCertificate here carries a non-minimal length, so only the BER reader frames it and pkix's
+    `check_signature_with_spki` (which frames the TBS as DER) declines it; the same check over the same octets
+    then runs through `check_signed_data`, and the entry is attributed.
+    """
+    ca_key, ca = make_ca()
+    _, leaf = make_leaf(ca_key, ca)
+    tbs = leaf.tbs_certificate_bytes
+    assert tbs[:2] == b"\x30\x81"  # one length octet after 0x81
+    ber_tbs = b"\x30\x82\x00" + tbs[2:]  # the same content, the length spelled in two octets
+    signature = ca_key.sign(ber_tbs, ec.ECDSA(hashes.SHA256()))
+    algorithm = bytes.fromhex(
+        "300a06082a8648ce3d040302"
+    )  # ecdsa-with-SHA256, as cryptography spells it
+    bit_string = b"\x03" + _der_length(len(signature) + 1) + b"\x00" + signature
+    body = ber_tbs + algorithm + bit_string
+    certificate = b"\x30" + _der_length(len(body)) + body
+
+    result = attribute_bytes(*x509_entry(certificate, [_der(ca)]))
+
+    assert result.verdict is Verdict.ATTRIBUTED
+    assert result.issuer_spki_sha256 == _spki_sha256(ca)
+
+
+def _der_length(length: int) -> bytes:
+    if length < 0x80:
+        return bytes([length])
+    octets = length.to_bytes((length.bit_length() + 7) // 8, "big")
+    return bytes([0x80 | len(octets)]) + octets
+
+
 def test_the_proved_corpus_attributes_without_a_single_finding() -> None:
     """Measured over tests/fixtures/entry-corpus.json (238 entries, two logs) on 2026-11-14.
 
     Under the default signature policy 225 attribute and 13 are UNKNOWN: precerts whose Precertificate Signing
     Certificate is signed with SHA-1, which `sigwire.verify.DEFAULT` declines. Under `LEGACY` all 238 attribute.
     No entry is refuted: the production logs present chains that certify what they logged.
+
+    Chain links (RFC6962§3.1¶15, ¶17): 246 links over the 238 entries (220 one-link chains, 13 two-link, 5 with a
+    single certificate). Under `LEGACY` all 246 verify; under the default policy 3 verify and 243 are UNKNOWN,
+    because the issuers' certificates are signed with SHA-1 RSA, which `DEFAULT` declines. None is broken.
     """
     corpus = json.loads(
         (pathlib.Path(__file__).parent / "fixtures" / "entry-corpus.json").read_text("utf-8")
@@ -341,3 +453,10 @@ def test_the_proved_corpus_attributes_without_a_single_finding() -> None:
     assert all(
         r.issuer_spki_sha256 == r.claimed_issuer for r in legacy if r.entry_type == "precert"
     )
+    default_links = [link.status for r in default for link in r.chain_links]
+    legacy_links = [link.status for r in legacy for link in r.chain_links]
+    assert len(default_links) == len(legacy_links) == 246
+    assert default_links.count(LinkStatus.VERIFIED) == 3
+    assert default_links.count(LinkStatus.UNKNOWN) == 243
+    assert all(status is LinkStatus.VERIFIED for status in legacy_links)
+    assert not any(r.link_findings for r in default + legacy)

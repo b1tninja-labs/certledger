@@ -12,13 +12,21 @@ What the documents require, read through primarysource:
   certify the end-entity certificate." RFC6962§3.1¶17 says the same of `precertificate_chain` ("MUST certify the
   first certificate", which erratum 4204, Reported, corrects to "the Precertificate"). RFC9162§5.6¶6: "If the
   submission does not certify itself, then the first element of chain MUST be present and MUST certify the
-  submission." The check is `pkix.validity.check_signed_data` over the entry's stored TBSCertificate octets
-  under the stored SPKI of `chain[0]`.
+  submission." The check is `pkix.validity.check_signature_with_spki` over the entry's stored TBSCertificate
+  octets under the stored SPKI of `chain[0]`.
+- **Every further link certifies the one before it.** RFC6962§3.1¶15 and ¶17: "Each following certificate MUST
+  directly certify the one preceding it." Each link `chain[i+1]` -> `chain[i]` is checked the same way and
+  reported in `Attribution.chain_links`, apart from the verdict: the entry's attribution rests on `chain[0]`
+  alone, and a broken link deeper in the chain is a separate finding (RFC9162§11.3¶1 "failing to present a chain
+  containing the certifier") carrying its index. Erratum 4204 on ¶17 is Reported, not Verified, and nothing here
+  relies on it.
 - **A Precertificate Signing Certificate is a CA, carries EKU 1.3.6.1.4.1.11129.2.4.4, and "MUST be directly
   certified by the (root or intermediate) CA certificate that will ultimately sign the end-entity
   TBSCertificate"** (RFC6962§3.1¶2). That CA is `chain[1]`. RFC9162 has no such certificate (RFC9162§1.3¶2
   lists its removal), so a PSC is a v1 construct and is read only from v1 chains, which is all `entries.py`
-  stores today.
+  stores today. A PSC exists to sign precertificates, so a PSC at the head of an *x509* entry is
+  `Finding.PSC_HEADS_X509_ENTRY`: the key that signed a final certificate is one RFC6962§3.1¶2 sets apart for
+  precertificates.
 - **`issuer_key_hash` names the final issuer.** RFC6962§3.2¶8: it is "the SHA-256 hash of the certificate
   issuer's public key ... needed to bind the issuer to the final certificate"; RFC9162§4.7¶4 the same of "the CA
   that issued the certificate or precertificate". So it must equal the SPKI hash of `chain[0]`, or of `chain[1]`
@@ -56,14 +64,16 @@ from pkix.errors import (
     SignaturePolicyRefused,
     SignatureUnsupported,
 )
-from pkix.validity import check_signed_data
+from pkix.validity import check_signature_with_spki, check_signed_data
 
 from .entries import EntryRecord
 
 __all__ = [
     "PRECERT_SIGNING_EKU",
     "Attribution",
+    "ChainLink",
     "Finding",
+    "LinkStatus",
     "Proof",
     "Verdict",
     "attribute",
@@ -106,6 +116,33 @@ class Finding(enum.StrEnum):
     PSC_NOT_CERTIFIED = "psc-not-certified"
     #: The leaf's `issuer_key_hash` is not the SPKI hash of the CA the chain shows (RFC6962§3.2¶8, RFC9162§4.7¶4).
     ISSUER_KEY_HASH_MISMATCH = "issuer-key-hash-mismatch"
+    #: An x509 entry's `chain[0]` carries the PSC EKU; a PSC signs only precertificates (RFC6962§3.1¶2).
+    PSC_HEADS_X509_ENTRY = "psc-heads-x509-entry"
+    #: `chain[i+1]`'s key does not verify `chain[i]` (RFC6962§3.1¶15, ¶17; RFC9162§11.3¶1). Reported per link in
+    #: `Attribution.chain_links`, never in `Attribution.findings`, so it does not decide the verdict.
+    CHAIN_LINK_BROKEN = "chain-link-broken"
+
+
+class LinkStatus(enum.StrEnum):
+    #: `chain[index+1]`'s stored SPKI verified `chain[index]`'s signature over its stored TBS octets.
+    VERIFIED = "verified"
+    #: The check ran and failed: `Finding.CHAIN_LINK_BROKEN`.
+    BROKEN = "broken"
+    #: The check could not run (unframeable certificate, unsupported algorithm, policy refusal). Not a refutation.
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class ChainLink:
+    """One link of the stored chain: does `chain[index + 1]` certify `chain[index]` (RFC6962§3.1¶15, ¶17)?"""
+
+    index: int
+    status: LinkStatus
+    reason: str
+
+    @property
+    def finding(self) -> Finding | None:
+        return Finding.CHAIN_LINK_BROKEN if self.status is LinkStatus.BROKEN else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +152,7 @@ class Attribution:
     `issuer_spki_sha256` is set only for `ATTRIBUTED`. `claimed_issuer` is what the entry asserted before any
     check: the leaf's `issuer_key_hash` for a precert, the SPKI hash of `chain[0]` for an x509 entry, or None
     when neither could be read. `reasons` carries one line per finding and per check that could not run.
+    `chain_links` holds one `ChainLink` per adjacent pair of the stored chain; it never changes `verdict`.
     """
 
     verdict: Verdict
@@ -124,6 +162,14 @@ class Attribution:
     proofs: frozenset[Proof]
     findings: tuple[Finding, ...]
     reasons: tuple[str, ...]
+    chain_links: tuple[ChainLink, ...] = ()
+
+    @property
+    def link_findings(self) -> tuple[tuple[int, Finding], ...]:
+        """`(index, Finding.CHAIN_LINK_BROKEN)` for every link whose check ran and failed."""
+        return tuple(
+            (link.index, link.finding) for link in self.chain_links if link.finding is not None
+        )
 
     def summary(self) -> str:
         issuer = (self.issuer_spki_sha256 or self.claimed_issuer or b"").hex()[:16] or "none"
@@ -134,6 +180,9 @@ class Attribution:
             parts.append("findings=" + ",".join(self.findings))
         if self.reasons:
             parts.append("; ".join(self.reasons))
+        broken = self.link_findings
+        if broken:
+            parts.append("broken-links=" + ",".join(str(index) for index, _ in broken))
         return " ".join(parts)
 
 
@@ -159,7 +208,7 @@ class _Builder:
         self.unknown = True
         self.reasons.append(f"unknown: {reason}")
 
-    def done(self, issuer: bytes | None) -> Attribution:
+    def done(self, issuer: bytes | None, links: tuple[ChainLink, ...] = ()) -> Attribution:
         if self.findings:
             verdict = Verdict.REFUTED
         elif self.unknown or issuer is None:
@@ -174,6 +223,7 @@ class _Builder:
             proofs=frozenset(self.proofs),
             findings=tuple(self.findings),
             reasons=tuple(self.reasons),
+            chain_links=links,
         )
 
 
@@ -210,27 +260,76 @@ def attribute_bytes(
     signed = leaf.entry.entry
     entry = _read(stored.certificate)
     chain = tuple(_read(certificate) for certificate in stored.chain)
+    links = _chain_links(chain, policy)
     if isinstance(signed, ctentry.PrecertEntry):
-        return _attribute_precert(signed.issuer_key_hash, entry, chain, policy)
+        return _attribute_precert(signed.issuer_key_hash, entry, chain, links, policy)
     claimed = _spki_hash(chain[0]) if chain else None
-    return _attribute_x509(entry, chain, claimed, policy)
+    return _attribute_x509(entry, chain, claimed, links, policy)
+
+
+def _chain_links(
+    chain: tuple[Certificate | None, ...], policy: sigwire.verify.Policy
+) -> tuple[ChainLink, ...]:
+    """RFC6962§3.1¶15, ¶17: "Each following certificate MUST directly certify the one preceding it."
+
+    One `ChainLink` per pair `chain[i+1]` -> `chain[i]`, checked over `chain[i]`'s stored TBS octets. The final
+    certificate is "a root certificate accepted by the log"; its own self-signature is not a link and is not
+    checked here.
+    """
+    links: list[ChainLink] = []
+    for index in range(len(chain) - 1):
+        subject, issuer = chain[index], chain[index + 1]
+        if subject is None or issuer is None:
+            which = index if subject is None else index + 1
+            links.append(
+                ChainLink(index, LinkStatus.UNKNOWN, f"chain[{which}] could not be framed")
+            )
+            continue
+        outcome, why = _verify(subject, issuer.subject_public_key_info, policy)
+        if outcome == "verified":
+            links.append(ChainLink(index, LinkStatus.VERIFIED, ""))
+        elif outcome == "invalid":
+            links.append(
+                ChainLink(
+                    index,
+                    LinkStatus.BROKEN,
+                    f"chain[{index + 1}]'s key does not verify chain[{index}] "
+                    f"(RFC6962§3.1¶15, ¶17; RFC9162§11.3¶1): {why}",
+                )
+            )
+        else:
+            links.append(ChainLink(index, LinkStatus.UNKNOWN, why))
+    return tuple(links)
 
 
 def _attribute_x509(
     entry: Certificate | None,
     chain: tuple[Certificate | None, ...],
     claimed: bytes | None,
+    links: tuple[ChainLink, ...],
     policy: sigwire.verify.Policy,
 ) -> Attribution:
     builder = _Builder("x509", claimed)
     signer = _signer(builder, entry, chain, policy)
-    return builder.done(signer)
+    head = chain[0] if chain else None
+    if head is not None:
+        psc = _has_psc_eku(head)
+        if psc is None:
+            builder.cannot("chain[0]'s extendedKeyUsage could not be read")
+        elif psc:
+            builder.finding(
+                Finding.PSC_HEADS_X509_ENTRY,
+                "chain[0] carries EKU 1.3.6.1.4.1.11129.2.4.4, and a Precertificate Signing Certificate "
+                "signs only precertificates, never a final certificate (RFC6962§3.1¶2)",
+            )
+    return builder.done(signer, links)
 
 
 def _attribute_precert(
     issuer_key_hash: bytes,
     entry: Certificate | None,
     chain: tuple[Certificate | None, ...],
+    links: tuple[ChainLink, ...],
     policy: sigwire.verify.Policy,
 ) -> Attribution:
     builder = _Builder("precert", issuer_key_hash)
@@ -238,13 +337,13 @@ def _attribute_precert(
     head = chain[0] if chain else None
     if not chain or head is None:
         # No chain (a finding already) or a head no reader frames (unknown already): nothing to compare to.
-        return builder.done(None)
+        return builder.done(None, links)
 
     psc = _has_psc_eku(head)
     final: bytes | None
     if psc is None:
         builder.cannot("chain[0]'s extendedKeyUsage could not be read")
-        return builder.done(None)
+        return builder.done(None, links)
     if psc:
         final = _check_psc(builder, head, chain, policy)
     else:
@@ -257,7 +356,7 @@ def _attribute_precert(
                 "issuer_key_hash names chain[1], so chain[0] signed as a Precertificate Signing Certificate, "
                 "but it lacks EKU 1.3.6.1.4.1.11129.2.4.4 (RFC6962§3.1¶2)",
             )
-            return builder.done(None)
+            return builder.done(None, links)
 
     if final is not None:
         if issuer_key_hash == final:
@@ -268,7 +367,7 @@ def _attribute_precert(
                 f"leaf issuer_key_hash {issuer_key_hash.hex()[:16]} is not the final CA's SPKI hash "
                 f"{final.hex()[:16]} (RFC6962§3.2¶8, RFC9162§4.7¶4)",
             )
-    return builder.done(final if signer is not None else None)
+    return builder.done(final if signer is not None else None, links)
 
 
 def _signer(
@@ -361,13 +460,16 @@ def _check_psc(
 def _verify(subject: Certificate, spki: bytes, policy: sigwire.verify.Policy) -> tuple[_Check, str]:
     """RFC 5280 section 6.1.3 step (a)(1) over the stored TBS octets, folded into verified / invalid / unknown.
 
-    `pkix.validity.check_signed_data` is called with the TBSCertificate slice the log stored (trust model I3) and
-    the inner algorithm field read here, rather than through `check_signature_with_spki`, because pkix re-reads the
-    TBS as strict DER to find that field and a logged certificate whose only fault is a value (an `&` in a
-    PrintableString) would then be unverifiable although its signed octets are intact.
+    `pkix.validity.check_signature_with_spki` verifies the TBSCertificate slice the log stored (trust model I3).
+    Since pkix ea70feb it reads the inner AlgorithmIdentifier with `lenient_values=True`, so a logged certificate
+    whose only fault is a value (an `&` in a PrintableString) stays verifiable. pkix still frames that TBS as DER,
+    so a certificate `_read` could frame only as BER raises `MalformedCertificate` there; for that case alone the
+    same check runs through `pkix.validity.check_signed_data` with the inner field read here, over the same
+    stored octets, rather than calling a signature with intact signed bytes unverifiable.
 
     Only `SignatureInvalid` refutes. Two algorithm fields that disagree (RFC 5280 section 4.1.1.2) are a defect of
-    the certificate, which says nothing about which key signed it, so that case is UNKNOWN and checked first.
+    the certificate, which says nothing about which key signed it, so that case is UNKNOWN and checked first
+    (pkix would raise `SignatureInvalid` for it).
     """
     try:
         inner = _tbs_signature_field(subject.tbs_certificate)
@@ -382,14 +484,17 @@ def _verify(subject: Certificate, spki: bytes, policy: sigwire.verify.Policy) ->
             "the certificate's two signature algorithm fields disagree (RFC 5280 section 4.1.1.2)",
         )
     try:
-        check_signed_data(
-            subject.tbs_certificate,
-            subject.signature_algorithm_raw,
-            inner,
-            subject.signature_value,
-            spki,
-            policy=policy,
-        )
+        try:
+            check_signature_with_spki(subject, spki, policy=policy)
+        except MalformedCertificate:
+            check_signed_data(
+                subject.tbs_certificate,
+                subject.signature_algorithm_raw,
+                inner,
+                subject.signature_value,
+                spki,
+                policy=policy,
+            )
     except SignatureInvalid as failure:
         return "invalid", str(failure)
     except SignatureUnsupported as failure:

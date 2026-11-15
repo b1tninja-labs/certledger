@@ -25,9 +25,11 @@ trust. When no presented certificate qualifies, every SCT whose log is pinned is
 **RSA logs.** RFC 6962 section 2.1.4 paragraph 1 lets a log sign with ECDSA P-256 or RSASSA-PKCS1-v1_5 SHA-256 with
 a key of at least 2048 bits. ECDSA SCTs go to `ctspy.sct.verify`; RSA SCTs go to `ctspy.loglist.
 verify_pkcs1_sha256` over the same transcript (`MerkleTreeLeaf.sct_transcript`), with the same identity check
-(`log_id` is SHA-256 over the pinned DER SPKI, RFC 6962 section 3.2 paragraph 7). `keys.KeyRing.load` refuses an
-RSA key today (it parses every pin as `EcdsaKey`), so an RSA pin reaches this module only from a ring built in
-code; this module does not widen what the pin file accepts.
+(`log_id` is SHA-256 over the pinned DER SPKI, RFC 6962 section 3.2 paragraph 7). The key comes from the pin file
+(`keys.KeyRing.load` accepts an RSA SPKI of at least 2048 bits and refuses a shorter one), parsed once by
+`keys.LogPin.public_key`, so this module and `keys.verify_sth` read the same key the same way. A pinned Ed25519
+key is a v2 parameter (RFC 9162 section 10.2.2, Table 11) that RFC 6962 section 2.1.4 paragraph 1 does not allow a
+v1 log, so a v1 SCT naming such a log is `undecided`.
 
 `ctspy.sct.verify_embedded` answers the same question for ECDSA logs, and since ctspy 5bf8688 it tries every
 presented certificate as the issuer. This module does not delegate to it, because it adds two things that function
@@ -44,13 +46,13 @@ from dataclasses import dataclass
 from asn1core import Asn1Error, names_equal, parse_certificate
 from ctspy import certscan, loglist
 from ctspy import sct as ctsct
-from ctspy.ecdsa import EcdsaKey, SignatureDecodeError
+from ctspy.ecdsa import EcdsaKey
 from ctspy.entry import MerkleTreeLeaf, PrecertEntry, TimestampedEntry, X509Entry
 from ctspy.errors import CtspyError, VerificationError
 from pkix.errors import PkixError, SignatureInvalid
 from pkix.validity import check_signature_with_spki
 
-from .keys import KeyRing, LogPin, UnknownLogKey
+from .keys import KeyRing, LogPin, PinProblem, UnknownLogKey
 
 __all__ = [
     "REFUTED",
@@ -74,7 +76,6 @@ UNDECIDED = "undecided"
 _SHA256 = 4
 _ECDSA = 3
 _RSA = 1
-_RSA_MIN_BITS = 2048  # RFC 6962 section 2.1.4 paragraph 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,22 +181,25 @@ def x509_entry(certificate: bytes, timestamp: int, extensions: bytes) -> Timesta
 
 
 def _pin_kind(pin: LogPin) -> tuple[str, EcdsaKey | tuple[int, int] | None, str]:
-    """The pinned key as something this module can verify with: ("ecdsa", key), ("rsa", (n, e)) or a reason."""
+    """The pinned key as something this module can verify with: ("ecdsa", key), ("rsa", (n, e)) or a reason.
+
+    `LogPin.public_key` is the one parser, and it refuses RSA under 2048 bits (RFC 6962 section 2.1.4 paragraph 1)
+    even for a pin built in code rather than loaded.
+    """
     try:
-        return "ecdsa", EcdsaKey.from_spki(pin.key_der), ""
-    except (SignatureDecodeError, CtspyError, ValueError):
-        pass
-    try:
-        modulus, exponent = loglist.rsa_public_from_spki(pin.key_der)
-    except ValueError as exc:
-        return "unknown", None, f"the pinned key is neither P-256 nor RSA ({exc})"
-    if modulus.bit_length() < _RSA_MIN_BITS:
-        return (
-            "unknown",
-            None,
-            f"the pinned RSA key is {modulus.bit_length()} bits; RFC 6962 section 2.1.4 requires 2048",
-        )
-    return "rsa", (modulus, exponent), ""
+        key = pin.public_key()
+    except PinProblem as exc:
+        return "unknown", None, f"the pinned {exc}"
+    if isinstance(key, EcdsaKey):
+        return "ecdsa", key, ""
+    if isinstance(key, tuple):
+        return "rsa", key, ""
+    return (
+        "unknown",
+        None,
+        "the pinned key is Ed25519, a v2 algorithm (RFC 9162 section 10.2.2, Table 11) that RFC 6962 section "
+        "2.1.4 paragraph 1 does not allow a v1 log; this v1 SCT is not judged",
+    )
 
 
 def _check(

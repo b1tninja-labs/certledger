@@ -170,7 +170,7 @@ def der(cert: x509.Certificate) -> bytes:
 
 
 def ring_of(*logs: Log) -> KeyRing:
-    """A ring built in code. `KeyRing.load` would refuse an RSA pin, so the RSA tests need this path."""
+    """A ring built in code, which skips the loader's checks: used to show a short RSA key is refused anyway."""
     return KeyRing(
         pins=tuple(
             LogPin(
@@ -275,13 +275,14 @@ def test_a_misordered_chain_is_undecided_not_refuted() -> None:
     assert choose_issuer([]).position is None
 
 
-def test_an_rsa_log_sct_verifies_with_pkcs1(tmp_path: Path) -> None:
+def test_an_rsa_log_sct_verifies_against_a_pin_loaded_from_toml(tmp_path: Path) -> None:
     """RFC 6962 section 2.1.4 paragraph 1: a log signs with P-256 or RSASSA-PKCS1-v1_5 SHA-256 (>= 2048 bits).
 
-    The RSA SCT verifies through `ctspy.loglist.verify_pkcs1_sha256`; one forged by another RSA key is refuted;
-    one declaring ECDSA in the RSA log's name is refuted (the pinned key cannot have made it); an algorithm this
-    module does not verify is undecided; a pinned RSA key under 2048 bits is undecided. `KeyRing.load` still
-    refuses an RSA pin, which is the limit reported for keys.py's owner.
+    The RSA log's key is pinned in a TOML file and loaded by `KeyRing.load` (the v1 log_id checked as SHA-256 over
+    the DER SPKI, RFC 6962 section 3.2 paragraph 7). The RSA SCT verifies through `ctspy.loglist.
+    verify_pkcs1_sha256`; one forged by another RSA key is refuted; one declaring ECDSA in the RSA log's name is
+    refuted (the pinned key cannot have made it); an algorithm this module does not verify is undecided. A 1024-bit
+    RSA pin is refused by the loader, and a ring built in code around one still leaves its SCT undecided.
     """
     ca_key, ca_cert = make_ca()
     log, forger, small = rsa_log(), rsa_log(), rsa_log(1024)
@@ -296,11 +297,17 @@ def test_an_rsa_log_sct_verifies_with_pkcs1(tmp_path: Path) -> None:
             (small, {}),
         ],
     )
-    report = verify_embedded([der(leaf), der(ca_cert)], ring_of(log, small))
+    ring = KeyRing.load(write_pins(tmp_path, [("rsa log", "https://rsa.test/", log.spki)]))
+    assert ring.for_origin("https://rsa.test/").key_type == "rsa"
+    report = verify_embedded([der(leaf), der(ca_cert)], ring)
     verdicts = [item.verdict for item in report.scts]
     assert verdicts == [VERIFIED, REFUTED, REFUTED, UNDECIDED, UNDECIDED]
     assert "rsa" in report.scts[0].reason
-    assert "2048" in report.scts[4].reason
+    assert report.scts[0].log == "rsa log"
+    assert "not pinned" in report.scts[4].reason
 
-    with pytest.raises(PinProblem, match="unusable"):
-        KeyRing.load(write_pins(tmp_path, [("rsa log", "https://rsa.test/", log.spki)]))
+    with pytest.raises(PinProblem, match="2048"):
+        KeyRing.load(write_pins(tmp_path / "small", [("small", "https://small.test/", small.spki)]))
+    built = verify_embedded([der(leaf), der(ca_cert)], ring_of(small))
+    assert built.scts[4].verdict == UNDECIDED
+    assert "2048" in built.scts[4].reason

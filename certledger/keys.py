@@ -25,6 +25,16 @@ written in dotted decimal (`log_oid = "1.3.6.1.4.1.11129.2.5.99"`) and encoded h
 octets with asn1core. A v2 STH is matched on that value and never on the key hash; a pin without a
 `log_oid` refuses every v2 STH. The OID is never inferred from the artifact - the caller's
 configuration decides which log, never the response (A7).
+
+**Three key types, each bound to the protocol version that allows it** (`cl.key-pins`, `cl.sct-rsa`,
+`cl.key-ed25519`). RFC 6962 section 2.1.4 paragraph 1: a v1 log signs with ECDSA P-256 or RSASSA-PKCS1-v1_5
+SHA-256 "using a key of at least 2048 bits". RFC 9162 section 2.2 paragraph 1 sends v2 logs to the IANA
+"Signature Algorithms" registry, whose initial contents (section 10.2.2 paragraph 7, Table 11) are
+ecdsa_secp256r1_sha256 and ed25519, and no RSA. So a pin may hold a P-256, an RSA (at least 2048 bits, refused
+on load otherwise) or an Ed25519 key, `LogPin.key_type` says which, and `verify_sth` verifies only the
+combinations the documents allow: P-256 for both versions (ctspy), RSA for v1 only, Ed25519 for v2 only. Any
+other combination raises `VerificationError`; none passes silently. The algorithm comes from the pinned key,
+never from the artifact (RFC 9162 section 4.1 paragraph 2 makes it a log parameter).
 """
 
 from __future__ import annotations
@@ -38,14 +48,41 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from asn1core import Asn1Error, check_oid, encode_oid, parse_oid_string, spki_sha256
+from asn1core.keys import ID_ECDSA_PUBLIC_KEY, ID_ED25519, ID_RSA_ENCRYPTION, parse_spki
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from ctspy import loglist
 from ctspy.ecdsa import EcdsaKey, SignatureDecodeError
-from ctspy.errors import VerificationError
+from ctspy.errors import CtspyError, VerificationError
 from ctspy.sth import SignedTreeHeadV1, SignedTreeHeadV2
 from ctspy.sth import verify as ctspy_verify
 
 from .errors import CertLedgerError
 
-__all__ = ["KeyRing", "LogPin", "PinProblem", "UnknownLogKey", "verify_sth"]
+__all__ = [
+    "ECDSA_P256",
+    "ED25519",
+    "RSA",
+    "RSA_MIN_BITS",
+    "KeyRing",
+    "LogPin",
+    "PinProblem",
+    "PublicKey",
+    "UnknownLogKey",
+    "verify_sth",
+]
+
+ECDSA_P256 = "ecdsa-p256"
+RSA = "rsa"
+ED25519 = "ed25519"
+RSA_MIN_BITS = 2048  # RFC 6962 section 2.1.4 paragraph 1: "a key of at least 2048 bits"
+
+# RFC 5246 section 7.4.1.4.1, the v1 DigitallySigned algorithm octets: sha256(4) with rsa(1).
+_V1_HASH_SHA256 = 4
+_V1_SIG_RSA = 1
+
+PublicKey = EcdsaKey | tuple[int, int] | Ed25519PublicKey
+"""A pinned key ready to verify with: `EcdsaKey`, RSA `(modulus, exponent)`, or an Ed25519 public key."""
 
 REQUIRED = (
     "log_id",
@@ -86,8 +123,23 @@ class LogPin:
     def spki_sha256(self) -> str:
         return spki_sha256(self.key_der)
 
+    @property
+    def key_type(self) -> str:
+        """`ECDSA_P256`, `RSA` or `ED25519`, from the SPKI's algorithm OID. Raises `PinProblem` for any other."""
+        return _key_type(self.key_der)
+
+    def public_key(self) -> PublicKey:
+        """The pinned key parsed for verification. Raises `PinProblem` if unusable or RSA under 2048 bits."""
+        return _public_key(self.key_der)
+
     def key(self) -> EcdsaKey:
-        return EcdsaKey.from_spki(self.key_der)
+        """The P-256 key, for callers that handle ECDSA only. Raises `VerificationError` for another type."""
+        key = self.public_key()
+        if not isinstance(key, EcdsaKey):
+            raise VerificationError(
+                f"{self.description}: the pinned key is {self.key_type}, not P-256"
+            )
+        return key
 
     def usable_for(self, origin: str) -> bool:
         return self.origin.rstrip("/") == origin.rstrip("/")
@@ -175,9 +227,9 @@ def _build(path: Path, index: int, entry: dict[str, object]) -> LogPin:
         # Parse the key now. A pin that cannot be loaded is a configuration error, and finding that
         # out during verification - after a fetch, under load, at night - is how it gets mistaken for
         # a compromised log.
-        EcdsaKey.from_spki(key_der)
-    except SignatureDecodeError as exc:
-        raise PinProblem(f"{path}: log #{index} key is unusable: {exc}") from exc
+        _public_key(key_der)
+    except PinProblem as exc:
+        raise PinProblem(f"{path}: log #{index} {exc}") from exc
     actual = hashlib.sha256(key_der).digest()
     if actual != declared_id:
         raise PinProblem(
@@ -254,5 +306,97 @@ def verify_sth(sth: SignedTreeHeadV1 | SignedTreeHeadV2, ring: KeyRing, *, origi
                 f"{origin}: the STH names log {sth.log_id.hex()} but the log_oid pinned for that "
                 f"URL is {pin.log_oid.hex()} ({pin.description})"
             )
-    ctspy_verify(sth, pin.key())
+    try:
+        key = pin.public_key()
+    except PinProblem as exc:
+        raise VerificationError(f"{origin}: {exc}") from exc
+    if isinstance(key, EcdsaKey):
+        ctspy_verify(sth, key)
+    elif isinstance(key, tuple):
+        if isinstance(sth, SignedTreeHeadV2):
+            raise VerificationError(
+                f"{origin}: the pinned key is RSA, which RFC 9162 section 10.2.2 (Table 11) does not "
+                "register for v2 logs; a v2 STH under an RSA pin is refused"
+            )
+        _verify_rsa_v1(sth, key, origin)
+    else:
+        if isinstance(sth, SignedTreeHeadV1):
+            raise VerificationError(
+                f"{origin}: the pinned key is Ed25519, which RFC 6962 section 2.1.4 paragraph 1 does not "
+                "allow a v1 log; a v1 STH under an Ed25519 pin is refused"
+            )
+        _verify_ed25519_v2(sth, key, origin)
     return pin
+
+
+def _key_type(key_der: bytes) -> str:
+    try:
+        oid = parse_spki(key_der).algorithm.oid
+    except (Asn1Error, ValueError) as exc:
+        raise PinProblem(f"key is unusable: not a SubjectPublicKeyInfo ({exc})") from exc
+    if oid == ID_ECDSA_PUBLIC_KEY:
+        return ECDSA_P256
+    if oid == ID_RSA_ENCRYPTION:
+        return RSA
+    if oid == ID_ED25519:
+        return ED25519
+    dotted = ".".join(map(str, oid))
+    raise PinProblem(
+        f"key is unusable: algorithm {dotted} is none of P-256 or RSA (RFC 6962 section 2.1.4 "
+        "paragraph 1) or Ed25519 (RFC 9162 section 10.2.2, Table 11)"
+    )
+
+
+def _public_key(key_der: bytes) -> PublicKey:
+    """Parse a pinned key: P-256 by ctspy, RSA by `ctspy.loglist`, Ed25519 by asn1core (RFC 8410)."""
+    kind = _key_type(key_der)
+    try:
+        if kind == ECDSA_P256:
+            return EcdsaKey.from_spki(key_der)  # refuses every curve but P-256
+        if kind == RSA:
+            modulus, exponent = loglist.rsa_public_from_spki(key_der)
+            if modulus.bit_length() < RSA_MIN_BITS:
+                raise PinProblem(
+                    f"key is unusable: the RSA key is {modulus.bit_length()} bits; RFC 6962 section "
+                    f"2.1.4 paragraph 1 requires at least {RSA_MIN_BITS}"
+                )
+            return modulus, exponent
+        raw = getattr(parse_spki(key_der).key, "key", None)
+        if not isinstance(raw, bytes):
+            raise PinProblem("key is unusable: the Ed25519 SPKI carries no key octets")
+        return Ed25519PublicKey.from_public_bytes(raw)
+    except (SignatureDecodeError, CtspyError, Asn1Error, ValueError) as exc:
+        raise PinProblem(f"key is unusable: {exc}") from exc
+
+
+def _verify_rsa_v1(sth: SignedTreeHeadV1, key: tuple[int, int], origin: str) -> None:
+    """RFC 6962 section 3.5: RSASSA-PKCS1-v1_5 SHA-256 over ctspy's `TreeHeadSignature` transcript.
+
+    The signed bytes are the ones ctspy builds for its own ECDSA check (`SignedTreeHeadV1.transcript`) and the
+    primitive is `ctspy.loglist.verify_pkcs1_sha256`; only the dispatch lives here. It belongs in
+    `ctspy.sth.verify`, which takes a P-256 key only, and should move there when ctspy grows an RSA path.
+    """
+    declared = (sth.hash_algorithm, sth.signature_algorithm)
+    if declared != (_V1_HASH_SHA256, _V1_SIG_RSA):
+        raise VerificationError(
+            f"{origin}: the v1 STH declares hash {declared[0]} and signature {declared[1]}, but the "
+            "key pinned for that origin is RSA, so only sha256(4)/rsa(1) can be genuine"
+        )
+    if not loglist.verify_pkcs1_sha256(sth.transcript(), sth.signature, *key):
+        raise VerificationError(
+            f"{origin}: the v1 STH's RSASSA-PKCS1-v1_5 SHA-256 signature does not verify against "
+            "the pinned key"
+        )
+
+
+def _verify_ed25519_v2(sth: SignedTreeHeadV2, key: Ed25519PublicKey, origin: str) -> None:
+    """RFC 9162 section 4.10 paragraph 7: the signature covers `tree_head`, which is ctspy's `transcript()`.
+
+    Ed25519 is PureEdDSA (Table 11 cites RFC 8032), so the message is the transcript itself, not a digest.
+    """
+    try:
+        key.verify(sth.signature, sth.transcript())
+    except InvalidSignature as exc:
+        raise VerificationError(
+            f"{origin}: the v2 STH's Ed25519 signature does not verify against the pinned key"
+        ) from exc

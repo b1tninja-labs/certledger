@@ -16,16 +16,19 @@ backwards ("a poorly-anchored first pin").
 from __future__ import annotations
 
 import base64
+import dataclasses
+import hashlib
 import json
 import pathlib
 import re
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 from _support import ephemeral_log, sign_v1_head, write_pins
 from asn1core import encode_oid, parse_oid_string
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa
 from ctspy.errors import VerificationError
 from ctspy.sth import (
     SIGNED_TREE_HEAD_V2,
@@ -36,7 +39,15 @@ from ctspy.sth import (
 )
 from ctspy.transcript import Writer
 
-from certledger.keys import KeyRing, PinProblem, UnknownLogKey, verify_sth
+from certledger.keys import (
+    ECDSA_P256,
+    ED25519,
+    RSA,
+    KeyRing,
+    PinProblem,
+    UnknownLogKey,
+    verify_sth,
+)
 
 FIXTURES = pathlib.Path(__file__).parent / "fixtures"
 PACKAGE_PINS = pathlib.Path(__file__).parents[1] / "keys" / "pins.toml"
@@ -288,3 +299,122 @@ def test_a_pin_nobody_can_attribute_or_revoke_is_refused(tmp_path: Path, field: 
     path.write_text("\n".join(lines), encoding="utf-8")
     with pytest.raises(PinProblem, match=field):
         KeyRing.load(path)
+
+
+def _spki(
+    private: rsa.RSAPrivateKey | ed25519.Ed25519PrivateKey | ec.EllipticCurvePrivateKey,
+) -> bytes:
+    return private.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+    )
+
+
+def _rsa_v1_head(private: rsa.RSAPrivateKey, *, declared: int = 1) -> SignedTreeHeadV1:
+    """RFC 6962 section 3.5: a v1 STH signed with RSASSA-PKCS1-v1_5 SHA-256 over ctspy's transcript."""
+    unsigned = SignedTreeHeadV1(
+        timestamp=1700000000000,
+        tree_size=3,
+        root_hash=bytes(range(32)),
+        signature=b"\x00",
+        hash_algorithm=4,
+        signature_algorithm=declared,
+    )
+    signature = private.sign(unsigned.transcript(), padding.PKCS1v15(), hashes.SHA256())
+    return dataclasses.replace(unsigned, signature=signature)
+
+
+def _v2_head(sign: Callable[[bytes], bytes], log_id: bytes) -> SignedTreeHeadV2:
+    head = TreeHeadDataV2(timestamp=1700000000000, tree_size=1, root_hash=bytes(32))
+    return SignedTreeHeadV2(log_id=log_id, tree_head=head, signature=sign(head.transcript()))
+
+
+def test_an_rsa_pin_loads_and_a_short_rsa_key_is_refused(tmp_path: Path) -> None:
+    """RFC 6962 section 2.1.4 paragraph 1: RSA logs use "a key of at least 2048 bits".
+
+    A 2048-bit RSA SPKI loads, says it is RSA, keeps the v1 log_id = SHA-256(DER SPKI) check (RFC 6962 section 3.2
+    paragraph 7) and the optional v2 `log_oid`; a 1024-bit one is refused on load, not at verification.
+    """
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    spki = _spki(private)
+    ring = KeyRing.load(
+        _pins_with_oid(tmp_path, "RSA Log", "https://rsa.test/", spki, TEST_LOG_OID)
+    )
+    pin = ring.for_origin("https://rsa.test/")
+    assert pin.key_type == RSA
+    assert pin.log_id == hashlib.sha256(spki).digest()
+    assert pin.log_oid == encode_oid(parse_oid_string(TEST_LOG_OID))
+    assert ring.by_log_id(pin.log_id) is pin
+    with pytest.raises(VerificationError, match="not P-256"):
+        pin.key()
+
+    wrong_id = write_pins(tmp_path / "id", [("RSA Log", "https://rsa.test/", spki)])
+    lines = wrong_id.read_text(encoding="utf-8").split("\n")
+    lines[1] = 'log_id = "' + base64.b64encode(bytes(32)).decode() + '"'
+    wrong_id.write_text("\n".join(lines), encoding="utf-8")
+    with pytest.raises(PinProblem, match="SHA-256 over the DER SPKI"):
+        KeyRing.load(wrong_id)
+
+    short_bits = 1024  # under RFC 6962 section 2.1.4 paragraph 1's minimum, on purpose
+    short = _spki(rsa.generate_private_key(public_exponent=65537, key_size=short_bits))
+    with pytest.raises(PinProblem, match=r"1024 bits.*at least 2048"):
+        KeyRing.load(write_pins(tmp_path / "short", [("Short", "https://short.test/", short)]))
+
+    p384 = _spki(ec.generate_private_key(ec.SECP384R1()))
+    with pytest.raises(PinProblem, match="unusable"):
+        KeyRing.load(write_pins(tmp_path / "p384", [("P-384", "https://p384.test/", p384)]))
+    _, p256, _ = ephemeral_log()
+    ecdsa_ring = KeyRing.load(
+        write_pins(tmp_path / "p256", [("P-256", "https://p256.test/", p256)])
+    )
+    assert ecdsa_ring.for_origin("https://p256.test/").key_type == ECDSA_P256
+
+
+def test_an_rsa_pin_verifies_a_v1_sth_and_refuses_everything_else(tmp_path: Path) -> None:
+    """RFC 6962 section 3.5 (the TreeHeadSignature ctspy builds) signed per section 2.1.4 paragraph 1 with RSA.
+
+    A genuine RSA v1 STH verifies; one by another RSA key fails; one declaring ecdsa(3) under the RSA pin fails;
+    a v2 STH under the RSA pin is refused, because RFC 9162 section 10.2.2 (Table 11) registers no RSA scheme.
+    """
+    private = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    origin = "https://rsa.test/"
+    ring = KeyRing.load(_pins_with_oid(tmp_path, "RSA Log", origin, _spki(private), TEST_LOG_OID))
+    assert verify_sth(_rsa_v1_head(private), ring, origin=origin).description == "RSA Log"
+
+    forger = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with pytest.raises(VerificationError, match="does not verify"):
+        verify_sth(_rsa_v1_head(forger), ring, origin=origin)
+    with pytest.raises(VerificationError, match=r"only sha256\(4\)/rsa\(1\)"):
+        verify_sth(_rsa_v1_head(private, declared=3), ring, origin=origin)
+
+    oid = encode_oid(parse_oid_string(TEST_LOG_OID))
+    v2 = _v2_head(lambda data: private.sign(data, padding.PKCS1v15(), hashes.SHA256()), oid)
+    with pytest.raises(VerificationError, match=re.escape("10.2.2")):
+        verify_sth(v2, ring, origin=origin)
+
+
+def test_an_ed25519_pin_verifies_a_v2_sth_and_refuses_a_v1_one(tmp_path: Path) -> None:
+    """RFC 9162 section 2.2 paragraph 1 and section 10.2.2 paragraph 7 (Table 11): ed25519 is a v2 algorithm.
+
+    The signature covers `tree_head` (section 4.10 paragraph 7). RFC 6962 section 2.1.4 paragraph 1 allows a v1
+    log only P-256 or RSA, so a v1 STH under an Ed25519 pin is refused, whoever signed it.
+    """
+    private = ed25519.Ed25519PrivateKey.generate()
+    origin = "https://ed.test/"
+    ring = KeyRing.load(_pins_with_oid(tmp_path, "Ed Log", origin, _spki(private), TEST_LOG_OID))
+    assert ring.for_origin(origin).key_type == ED25519
+    oid = encode_oid(parse_oid_string(TEST_LOG_OID))
+    assert verify_sth(_v2_head(private.sign, oid), ring, origin=origin).description == "Ed Log"
+
+    other = ed25519.Ed25519PrivateKey.generate()
+    with pytest.raises(VerificationError, match="does not verify"):
+        verify_sth(_v2_head(other.sign, oid), ring, origin=origin)
+    with pytest.raises(VerificationError, match="names log"):
+        verify_sth(
+            _v2_head(private.sign, hashlib.sha256(_spki(private)).digest()), ring, origin=origin
+        )
+    v1 = SignedTreeHeadV1(
+        timestamp=1700000000000, tree_size=1, root_hash=bytes(32), signature=b"\x00"
+    )
+    v1 = dataclasses.replace(v1, signature=private.sign(v1.transcript()))
+    with pytest.raises(VerificationError, match=re.escape("2.1.4")):
+        verify_sth(v1, ring, origin=origin)

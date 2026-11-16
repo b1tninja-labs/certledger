@@ -580,6 +580,32 @@ its P-256 or RSA ones.
 - **Record layout.** The curve_id values, the flags and the shard size are **not fixed** until emitm's handoff text
   arrives verbatim. If it lacks them, they go to the owner.
 
+**From emitm's handoff text (received verbatim via ctspy, 2026-11-15).**
+- **The record.** `48 bytes x, 48 bytes y, curve_id:uint8, flags:uint8, source_len:uint16, source bytes`, one
+  record per distinct key.
+- **Who emits coordinates.** asn1core does, so no consumer re-parses DER: `asn1core.keys.key_material`, asn1core
+  c089aa8.
+- **Curve id.** It must be explicit, never inferred from the key length.
+- **Shards.** They must let a scan start before the corpus is finished, "e.g. one file per log or per ~1M keys" (a
+  suggestion, not a spec). Concatenated PEM is the acceptable fallback; one file per certificate is the shape to
+  avoid.
+- **Purpose.** The screen looks for small private exponents across the whole population.
+- **Scale.** The screener's host point walk (about 58k additions/s) is the bottleneck. A corpus of tens of millions
+  of distinct keys turns the scan into a real implementation project for emitm, so `distinct_keys` must be reported
+  early.
+
+**Still not specified, for the owner (the handoff says to decide them, and certledger does not guess):**
+- the curve_id values;
+- the flags bit layout;
+- what the source bytes contain;
+- how P-256's 32-byte coordinates sit in a 48-byte field;
+- the shard size;
+- the `.meta.json` fields, which the handoff cites from `M:	rustatlas\README.md`, outside this workspace;
+- the handoff's three scope questions:
+  - which curves (P-384 only today; the corpus is likely mostly P-256);
+  - which window (by notBefore; a walk is by index, so the window filters the corpus, not the requests);
+  - which named logs.
+
 **Proposal (certledger's, not yet agreed with the screener):** P-521 keys (whose 66-byte coordinates exceed the
 48-byte field), RSA keys and compressed EC points go to the PEM-fallback shards. Those shards' meta says so, so
 the screener's coverage report cannot count them as screened.

@@ -530,6 +530,49 @@ and RFC 6962's v1 equivalent, `get-roots` (section 4.7), returns an unsigned lis
 to build. The two projects close a loop — `trustatlas` defines the scope, this collects the population, and SPKI
 SHA-256 is the join between them.
 
+## Leaf collection for weak-key screening (owner decision, 2026-11-15)
+
+**Purpose.** Defensive research: find any CA or sub-CA that issues leaves with weak or entropy-less keys, the failure
+the eMudhra incident showed (`INCIDENT-CT-FORENSICS.md`). The catalog comes first, CAs and then each CA's leaves.
+Bulk download from CT is intended in principle, because the crt.sh replacement needs millions of certificates
+anyway. **No bulk walk starts from this plan.** The logs, the window and the request budget of each walk are the
+owner's to set before a run, so everything below is built and tested offline first.
+
+**What "issuer-first" can and cannot mean.** There is no search-by-issuer message in the CT API (above, and RFC 9162
+section 5). A log cannot be asked for one CA's leaves. So issuer-first is an order of *work and artifacts*, not of
+requests:
+
+1. **The CA layer first.** Every stored entry's `extra_data` carries the chain the submitter sent (RFC 6962 section
+   3.1, RFC 9162 section 5.6). The issuers in those chains are the sub-CAs, including ones never logged as entries
+   of their own. A small walk per log, or the corpora already held, yields the catalog long before the leaves do.
+   Each chain edge is marked *signed* (`attribution.py` verified it over stored bytes) or *chain-asserted*
+   (unsigned `extra_data`). Trust model I2: an unsigned chain proves nothing about who issued what.
+2. **The catalog goes to trustatlas as an artifact**, `certledger.ca-catalog/1`, which trustatlas's `ta.ca_catalog`
+   reads. trustatlas never fetches from a log.
+3. **Leaves are partitioned by issuer as they are walked.** The walk is still a walk of index ranges (`walk.py`,
+   `v2walk.py`). Each stored leaf lands in its issuer's corpus, keyed by the issuer SPKI the attribution proved, and
+   by the chain-asserted one otherwise, labelled as such. The order lets screening of a CA begin as soon as that
+   CA's leaves are present, without waiting for the whole log.
+
+**The screener's corpus format.** The format is the handoff for emitm's `gpu_leaf_scan.py` (forwarded by ctspy to
+the coordinator). Point extraction from the SPKI (curve, x, y; RSA modulus and exponent) is asn1core's
+(`asn1core.keys.parse_spki` returns the curve OID and the point octets today), and certledger calls it by path.
+- **Records** are fixed-width: 48 bytes of x, 48 bytes of y, curve_id, flags, then source_len and source.
+- **Dedup and storage:** records are deduplicated by SPKI and point and sharded. When a key cannot be written as a
+  record, the shard falls back to concatenated PEM.
+- **Provenance:** each shard has a `.meta.json` with collected_at, logs[] (id and URL), segments[], curve_counts,
+  total_leaves, distinct_keys, and the tool and its version. The SPKI travels beside the coordinates. CA certificates
+  are flagged apart from leaves.
+
+**Coverage is graded, never assumed.** Coverage is reported per issuer, log, window and curve. It is built on
+`certledger.coverage-index/1`, so an unwalked range stays unwalked and is never "no weak keys". The screener reads
+P-384 only, so curve_counts travel with every verdict: an issuer screened on its P-384 leaves has said nothing about
+its P-256 or RSA ones.
+
+**Findings never go in certledger.** A recovered key becomes a proof of possession in `keyproof`'s register, after
+disclosure, and disclosure is the owner's call. certledger holds the corpus and its coverage. It holds no verdict
+about any key.
+
 ## Unverified
 
 - Page sizes: one observation per operator, from index 0. 32 and 256 are observed caps, not proven maxima.

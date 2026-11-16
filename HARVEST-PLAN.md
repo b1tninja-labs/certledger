@@ -569,6 +569,21 @@ the coordinator). Point extraction from the SPKI (curve, x, y; RSA modulus and e
 P-384 only, so curve_counts travel with every verdict: an issuer screened on its P-384 leaves has said nothing about
 its P-256 or RSA ones.
 
+**Decided with the coordinator, 2026-11-15:**
+- **Issuer-first.** It orders the work and the artifacts, not the requests. RFC 9162 section 5 has no issuer query.
+  The CA catalog comes first. Every walk is a full walk, partitioned by issuer key as it goes, and per-issuer corpora
+  and coverage grades are what come out of it.
+- **Dedup.** There is one record per distinct key. Every certificate that carried that key, precert and final, in
+  every log, is listed in the shard's `.meta.json`.
+- **Storage.** Shards go in a local data directory only and are never committed or published. Their retention is
+  the owner's call, inside `cl.aup-review`.
+- **Record layout.** The curve_id values, the flags and the shard size are **not fixed** until emitm's handoff text
+  arrives verbatim. If it lacks them, they go to the owner.
+
+**Proposal (certledger's, not yet agreed with the screener):** P-521 keys (whose 66-byte coordinates exceed the
+48-byte field), RSA keys and compressed EC points go to the PEM-fallback shards. Those shards' meta says so, so
+the screener's coverage report cannot count them as screened.
+
 **Findings never go in certledger.** A recovered key becomes a proof of possession in `keyproof`'s register, after
 disclosure, and disclosure is the owner's call. certledger holds the corpus and its coverage. It holds no verdict
 about any key.

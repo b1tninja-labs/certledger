@@ -600,7 +600,7 @@ its P-256 or RSA ones.
 - what the source bytes contain;
 - how P-256's 32-byte coordinates sit in a 48-byte field;
 - the shard size;
-- the `.meta.json` fields, which the handoff cites from `M:	rustatlas\README.md`, outside this workspace;
+- the `.meta.json` fields, which the handoff cites from `M:\trustatlas\README.md`, outside this workspace;
 - the handoff's three scope questions:
   - which curves (P-384 only today; the corpus is likely mostly P-256);
   - which window (by notBefore; a walk is by index, so the window filters the corpus, not the requests);

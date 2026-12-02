@@ -68,6 +68,7 @@ __all__ = [
     "EntryStats",
     "EntryStore",
     "certificate_ca_flag",
+    "leaf_timestamp_ms",
 ]
 
 BASIC_CONSTRAINTS_OID = (2, 5, 29, 19)
@@ -418,6 +419,22 @@ def _certificate_facts(
         elif extension.oid in (SCT_LIST_OID, TRANSPARENCY_INFORMATION_OID):
             has_sct = True
     return hashlib.sha256(parsed.subject_public_key_info).digest(), ca, has_sct, None, strict
+
+
+def leaf_timestamp_ms(leaf: bytes) -> int | None:
+    """The v1 leaf's timestamp, milliseconds since 1970-01-01, or None when the leaf does not parse.
+
+    RFC 6962 section 3.4 paragraph 8: the timestamp is the signed certificate timestamp for this
+    entry. RFC 6962 section 3.2 paragraph 13: NTP time, leap seconds ignored.
+    """
+    try:
+        parsed = ctentry.MerkleTreeLeaf.parse(leaf)
+    except CtspyError:
+        return None
+    stamp = parsed.entry.timestamp
+    if not isinstance(stamp, int) or isinstance(stamp, bool) or stamp < 0:
+        return None
+    return stamp
 
 
 def certificate_ca_flag(certificate: bytes) -> bool | None:

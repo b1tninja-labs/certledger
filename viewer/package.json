@@ -1,0 +1,32 @@
+{
+  "name": "@certledger/viewer",
+  "version": "0.0.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "description": "Read-only X.509 certificate dialog. Decoding is asn1wire. This package does not verify signatures or decide trust.",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "test": "node --test test/export.test.ts test/tree.test.ts test/graph.test.ts",
+    "typecheck": "tsc --noEmit",
+    "build": "esbuild src/certificate-app.tsx --bundle --format=iife --outfile=dist/certificate.js --target=es2022 --jsx=automatic --alias:react=./node_modules/react/index.js --alias:react/jsx-runtime=./node_modules/react/jsx-runtime.js --alias:react/jsx-dev-runtime=./node_modules/react/jsx-dev-runtime.js"
+  },
+  "dependencies": {
+    "asn1wire": "file:../../asn1wire"
+  },
+  "peerDependencies": {
+    "react": ">=18",
+    "react-dom": ">=18"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "@types/react": "^19.2.2",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "typescript": "^5.9.3",
+    "@types/react-dom": "^19.2.2",
+    "esbuild": "^0.25.0"
+  }
+}

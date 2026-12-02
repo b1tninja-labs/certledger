@@ -47,6 +47,9 @@ CREATE TABLE IF NOT EXISTS leaves (
     issuer_authenticated INTEGER NOT NULL,
     subject_spki BLOB,
     serial TEXT,
+    subject_cn TEXT,
+    timestamp_ms INTEGER,
+    not_before_ms INTEGER,
     PRIMARY KEY (log_slug, leaf_index)
 );
 CREATE INDEX IF NOT EXISTS leaves_by_identity ON leaves(identity);
@@ -88,7 +91,28 @@ def connect(path: Path) -> sqlite3.Connection:
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.executescript(DDL)
+    _ensure_subject_cn(connection)
+    _ensure_leaf_times(connection)
     return connection
+
+
+def _ensure_subject_cn(connection: sqlite3.Connection) -> None:
+    """Add the subject common-name column to an index built before it existed."""
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(leaves)")}
+    if "subject_cn" not in columns:
+        connection.execute("ALTER TABLE leaves ADD COLUMN subject_cn TEXT")
+
+
+def _ensure_leaf_times(connection: sqlite3.Connection) -> None:
+    """Add the log timestamp and notBefore to an index built before they existed.
+
+    Both are milliseconds since 1970-01-01. An old row stays null until the index is rebuilt.
+    """
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(leaves)")}
+    if "timestamp_ms" not in columns:
+        connection.execute("ALTER TABLE leaves ADD COLUMN timestamp_ms INTEGER")
+    if "not_before_ms" not in columns:
+        connection.execute("ALTER TABLE leaves ADD COLUMN not_before_ms INTEGER")
 
 
 def forbidden_strings(value: object) -> list[str]:

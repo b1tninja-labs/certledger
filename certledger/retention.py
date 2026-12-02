@@ -7,14 +7,22 @@ entry again from the log that stored it. The file name and the upstream server
 are functions of the log and the leaf index, so the policy does not name them.
 
 `decide` picks the strongest matching rule. `body` outranks `days`, `days`
-outranks `sample`, and `sample` outranks `index`. A watchlist row set to
-`index` does not weaken a class set to `body`. Saving the file does not delete
-stored bytes, and nothing here claims a certificate is missing from a log.
+outranks `sample`, and `sample` outranks `index`. A domain or an issuer watch
+set to `index` does not weaken a class set to `body`. A watch set to `body`
+does not weaken anything else. It can only raise the keep, the same way a
+domain rule can. Saving the file does not delete stored bytes, and nothing
+here claims a certificate is missing from a log.
 
-The starting domain list is package and distribution names. The admin page
+An entry the reader cannot frame starts as a sample: ten percent, for 90 days,
+and at most 4 GiB of the newest such bytes. A submission a log does not append
+is not an entry. The starting domain list is package and distribution names. The admin page
 edits it. A domain matches the subject common name. It also matches a subject
 alternative name when `include_sans` is true, which is how a new policy starts.
 `anyExtendedKeyUsage` is a purpose of its own.
+
+A pin follows attributes of one certificate: the certificate itself, its subject
+common name, its key, certificates that key issues, the same issuer, or DNS
+names on it. Any checked attribute matches. A pin can only raise the keep.
 """
 
 from __future__ import annotations
@@ -38,6 +46,7 @@ CLASSES = (
     "self-issued-ca",
     "code-signing",
     "precert-signing",
+    "opaque",
     "other",
 )
 KEEPS = ("body", "days", "sample", "index")
@@ -46,6 +55,7 @@ CLASS_LABELS = {
     "self-issued-ca": "Self-issued CA",
     "code-signing": "Code signing",
     "precert-signing": "Precertificate signing",
+    "opaque": "Unreadable entry",
     "other": "Everything else",
 }
 KEEP_LABELS = {
@@ -69,9 +79,64 @@ LIMITS = (
     "single path",
 )
 
-# Package indexes, distribution hosts, and the signing services that publish
-# them. The page can add or drop a name; this is only the file a new store starts with.
+# example.org is the reserved documentation name, so it leads the watchlist.
+# The next names are the landscape critical hosts from pkgtrust collection
+# 20261117-focus-full (suggestion groups shared, key-server, and origin).
+# The rest are package indexes and the signing services that publish them.
+# A host of three or more labels also starts with its parent and `*.` that
+# parent, so www.kernel.org keeps kernel.org and one label under it.
+# The page can add or drop a name; this is only the file a new store starts with.
 DEFAULT_DOMAINS = (
+    "example.org",
+    "raw.githubusercontent.com",
+    "github.com",
+    "ftp.openbsd.org",
+    "ftp.gnu.org",
+    "cdn.openbsd.org",
+    "api.github.com",
+    "ftpmirror.gnu.org",
+    "gitlab.com",
+    "www.kernel.org",
+    "sourceware.org",
+    "git.savannah.gnu.org",
+    "downloads.sourceforge.net",
+    "gcc.gnu.org",
+    "musl.libc.org",
+    "archlinux.org",
+    "slackbuilds.org",
+    "deb.debian.org",
+    "ghcr.io",
+    "archive.ubuntu.com",
+    "distfiles.gentoo.org",
+    "aur.archlinux.org",
+    "bordeaux.guix.gnu.org",
+    "buildroot.org",
+    "cache.nixos.org",
+    "cdn.netbsd.org",
+    "cdn.opensuse.org",
+    "channels.nixos.org",
+    "ci.guix.gnu.org",
+    "conda.anaconda.org",
+    "dl-cdn.alpinelinux.org",
+    "downloads.openwrt.org",
+    "formulae.brew.sh",
+    "git.openembedded.org",
+    "git.openwrt.org",
+    "git.slackbuilds.org",
+    "git.yoctoproject.org",
+    "packages.macports.org",
+    "packages.wolfi.dev",
+    "pkg.freebsd.org",
+    "ports.ubuntu.com",
+    "repo-default.voidlinux.org",
+    "repo.chimera-linux.org",
+    "repo.msys2.org",
+    "rsync.gentoo.org",
+    "rsync.macports.org",
+    "security.debian.org",
+    "security.ubuntu.com",
+    "sstate.yoctoproject.org",
+    "tarballs.nixos.org",
     "pypi.org",
     "files.pythonhosted.org",
     "registry.npmjs.org",
@@ -89,23 +154,15 @@ DEFAULT_DOMAINS = (
     "repo.packagist.org",
     "nuget.org",
     "api.nuget.org",
-    "deb.debian.org",
-    "security.debian.org",
-    "archive.ubuntu.com",
-    "security.ubuntu.com",
     "dl.fedoraproject.org",
     "packages.microsoft.com",
     "download.docker.com",
     "registry.hub.docker.com",
-    "ghcr.io",
     "quay.io",
     "gcr.io",
     "archive.apache.org",
     "downloads.apache.org",
-    "ftp.gnu.org",
     "registry.k8s.io",
-    "github.com",
-    "gitlab.com",
     "bitbucket.org",
     "objects.githubusercontent.com",
     "sigstore.dev",
@@ -118,21 +175,39 @@ DEFAULT_EKUS = (
 )
 
 _KEEP_RANK = {"body": 3, "days": 2, "sample": 1, "index": 0}
-_SOURCE_RANK = {"domain": 0, "eku": 1, "class": 2}
+_SOURCE_RANK = {"pin": -1, "domain": 0, "issuer": 1, "demand": 2, "eku": 3, "class": 4}
 _RULE_KEYS = frozenset({"keep", "keep_days", "sample_percent"})
 _HEX = frozenset("0123456789abcdefABCDEF")
 _NUMBER = re.compile(r"[1-9][0-9]*")
-_ROW = re.compile(r"(eku|domain)\.(\d+)\.(purpose|name|keep|keep_days|sample_percent)\Z")
+_SPKI = re.compile(r"[0-9a-f]{64}")
+_ROW = re.compile(
+    r"(eku|domain|issuer)\.(\d+)\.(purpose|name|spki|keep|keep_days|sample_percent)\Z"
+)
 MAX_DAYS = 36500
+# An entry the reader cannot frame. Ten percent of those bytes, for 90 days,
+# and at most this many gibibytes, newest first. A submission a log does not
+# append is not an entry, so it is not in this sample.
+OPAQUE_SAMPLE_PERCENT = 10
+OPAQUE_KEEP_DAYS = 90
+DEFAULT_OPAQUE_BUDGET_GIB = 4
+MAX_OPAQUE_BUDGET_GIB = 64
 MAX_DOMAINS = 500
 MAX_EKUS = 64
+MAX_ISSUERS = 64
+MAX_PINS = 64
+MAX_PIN_NAMES = 32
+MAX_LABEL = 120
+MAX_SUBJECT = 200
 BLANK_DOMAINS = 5
 BLANK_EKUS = 2
+BLANK_ISSUERS = 1
 MAX_BODY = 256 * 1024
+_FORM_INDEX_CAP = MAX_DOMAINS + BLANK_DOMAINS + MAX_EKUS + BLANK_EKUS + MAX_ISSUERS + BLANK_ISSUERS
 
 __all__ = [
     "BLANK_DOMAINS",
     "BLANK_EKUS",
+    "BLANK_ISSUERS",
     "CLASSES",
     "CLASS_LABELS",
     "DECISION_SCHEMA",
@@ -142,8 +217,10 @@ __all__ = [
     "KNOWN_PURPOSES",
     "LIMITS",
     "MAX_BODY",
+    "MAX_ISSUERS",
     "SCHEMA",
     "RetentionRejected",
+    "add_pin",
     "canonical_domain",
     "decide",
     "decision_from_fields",
@@ -155,6 +232,7 @@ __all__ = [
     "origin_errors",
     "parse_form",
     "parse_policy",
+    "pin_from_fields",
     "policy_from_body",
     "refused",
     "save_policy",
@@ -170,17 +248,47 @@ class RetentionRejected(CertLedgerError):
         self.draft = draft
 
 
+def _starting_domains() -> tuple[str, ...]:
+    """The watchlist a new store starts with.
+
+    Each listed host is kept. A host of three or more labels also keeps its
+    parent and one label under that parent. The parent is one label shorter
+    and still has two labels, so this does not invent a public suffix.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for host in DEFAULT_DOMAINS:
+        _add_domain(names, seen, host)
+        labels = host.split(".")
+        if len(labels) < 3:
+            continue
+        parent = ".".join(labels[1:])
+        if parent.count(".") < 1:
+            continue
+        _add_domain(names, seen, parent)
+        _add_domain(names, seen, f"*.{parent}")
+    return tuple(names)
+
+
+def _add_domain(names: list[str], seen: set[str], text: str) -> None:
+    canonical = canonical_domain(text)
+    if canonical is None or canonical in seen:
+        return
+    seen.add(canonical)
+    names.append(canonical)
+
+
 def default_policy() -> dict[str, Any]:
     """The policy a store starts with, before anyone saves the admin page."""
     policy, errors = parse_policy(
         {
             "schema": SCHEMA,
-            "classes": {
-                class_id: _rule("index" if class_id == "other" else "body") for class_id in CLASSES
-            },
+            "classes": {class_id: _default_class(class_id) for class_id in CLASSES},
             "ekus": [_row("purpose", purpose, keep) for purpose, keep in DEFAULT_EKUS],
-            "domains": [_row("name", name, "body") for name in DEFAULT_DOMAINS],
+            "domains": [_row("name", name, "body") for name in _starting_domains()],
+            "issuers": [],
             "include_sans": True,
+            "opaque_budget_gib": DEFAULT_OPAQUE_BUDGET_GIB,
             "limits": list(LIMITS),
             "may_claim_absent": False,
         }
@@ -204,19 +312,46 @@ def parse_policy(document: object) -> tuple[dict[str, Any] | None, list[str]]:
         errors.append("limits are the three local-store lines")
     classes = document.get("classes")
     parsed_classes: dict[str, dict[str, Any]] = {}
-    if not isinstance(classes, Mapping) or set(classes) != set(CLASSES):
-        errors.append(
-            "classes are subordinate-ca, self-issued-ca, code-signing, precert-signing and other"
-        )
+    class_error = (
+        "classes are subordinate-ca, self-issued-ca, code-signing, "
+        "precert-signing, opaque and other"
+    )
+    if not isinstance(classes, Mapping):
+        errors.append(class_error)
     else:
-        for class_id in CLASSES:
-            rule, row_errors = _parse_rule(classes[class_id], CLASS_LABELS[class_id])
-            errors.extend(row_errors)
-            parsed_classes[class_id] = rule
+        unknown = set(classes) - set(CLASSES)
+        missing = set(CLASSES) - set(classes) - {"opaque"}
+        if unknown or missing:
+            errors.append(class_error)
+        else:
+            for class_id in CLASSES:
+                if class_id not in classes:
+                    parsed_classes[class_id] = _default_class(class_id)
+                    continue
+                rule, row_errors = _parse_rule(classes[class_id], CLASS_LABELS[class_id])
+                errors.extend(row_errors)
+                parsed_classes[class_id] = rule
+    budget = DEFAULT_OPAQUE_BUDGET_GIB
+    if "opaque_budget_gib" in document:
+        raw_budget = document.get("opaque_budget_gib")
+        if (
+            isinstance(raw_budget, bool)
+            or not isinstance(raw_budget, int)
+            or not 1 <= raw_budget <= MAX_OPAQUE_BUDGET_GIB
+        ):
+            errors.append("unreadable sample budget is a whole number of gibibytes from 1 to 64")
+        else:
+            budget = raw_budget
     ekus, eku_errors = _parse_named(document.get("ekus"), "purpose", "purpose", MAX_EKUS)
     domains, domain_errors = _parse_named(document.get("domains"), "name", "domain", MAX_DOMAINS)
+    if "issuers" in document:
+        issuers, issuer_errors = _parse_issuers(document.get("issuers"))
+    else:
+        issuers = []
+        issuer_errors = []
     errors.extend(eku_errors)
     errors.extend(domain_errors)
+    errors.extend(issuer_errors)
     include_sans = True
     if "include_sans" in document:
         flag = document["include_sans"]
@@ -224,6 +359,12 @@ def parse_policy(document: object) -> tuple[dict[str, Any] | None, list[str]]:
             include_sans = flag
         else:
             errors.append("include_sans is true or false")
+    if "pins" in document:
+        pins, pin_errors = _parse_pins(document.get("pins"))
+    else:
+        pins = []
+        pin_errors = []
+    errors.extend(pin_errors)
     if forbidden_strings(document):
         errors.append("a string value contains a forbidden phrase")
     if errors:
@@ -234,7 +375,10 @@ def parse_policy(document: object) -> tuple[dict[str, Any] | None, list[str]]:
             "classes": parsed_classes,
             "ekus": ekus,
             "domains": domains,
+            "issuers": issuers,
+            "pins": pins,
             "include_sans": include_sans,
+            "opaque_budget_gib": budget,
             "limits": list(LIMITS),
             "may_claim_absent": False,
         },
@@ -282,13 +426,30 @@ def decide(
     self_issued_ca: bool = False,
     code_signing: bool = False,
     precert_signing: bool = False,
+    opaque: bool = False,
     subject_names: Sequence[str] = (),
     sans: Sequence[str] = (),
+    demand_names: Sequence[str] = (),
+    issuer_spki: str | None = None,
+    identity: str | None = None,
+    sha256: str | None = None,
+    subject_cn: str | None = None,
+    subject_spki: str | None = None,
 ) -> dict[str, Any]:
     """The strongest rule that matches this certificate. `other` always matches.
 
-    Domain rules match `dns_names` and `subject_names`. They match `sans` when
+    `opaque` is an entry the reader cannot frame. A submission a log does not
+    append is not an entry and is not passed here. Domain rules match
+    `dns_names` and `subject_names`. They match `sans` when
     `include_sans` is true, and when a policy saved earlier omits the key.
+    `demand_names` are names the reader was asked for often enough to keep.
+    A match keeps the bytes for 90 days. A domain rule that keeps the bytes
+    outright still wins. `issuer_spki` matches an issuer watch when it is that
+    key.     A watch can only raise the keep. A pin matches when any attribute it
+    stored matches: `identity` is the TBS identity, `sha256` is the certificate
+    hash, `subject_cn` is the subject common name, `subject_spki` is this key,
+    `descendants` is that key used as an issuer, `issuer` is the issuer key,
+    and `names` are DNS names. A pin can only raise the keep.
     """
     matches: list[dict[str, Any]] = []
     classes = policy["classes"]
@@ -297,6 +458,7 @@ def decide(
         "self-issued-ca": self_issued_ca,
         "code-signing": code_signing,
         "precert-signing": precert_signing,
+        "opaque": opaque,
     }
     for class_id, enabled in flags.items():
         if enabled:
@@ -313,6 +475,28 @@ def decide(
     for rule in policy["domains"]:
         if any(domain_matches(rule["name"], host) for host in hosts):
             matches.append(_picked("domain", rule["name"], rule))
+    watched = issuer_spki if isinstance(issuer_spki, str) and _SPKI.fullmatch(issuer_spki) else None
+    if watched is not None:
+        for rule in policy.get("issuers") or []:
+            if rule["spki"] == watched:
+                matches.append(_picked("issuer", watched, rule))
+    for pin in policy.get("pins") or []:
+        if _pin_matches(
+            pin,
+            identity=identity,
+            sha256=sha256,
+            subject_cn=subject_cn,
+            subject_spki=subject_spki,
+            issuer_spki=watched,
+            hosts=hosts,
+        ):
+            matches.append(_picked("pin", str(pin.get("label") or ""), pin))
+    for name in demand_names:
+        if any(domain_matches(name, host) for host in hosts):
+            matches.append(
+                _picked("demand", name, {"keep": "days", "keep_days": 90, "sample_percent": 0})
+            )
+            break
     chosen = matches[0]
     for item in matches[1:]:
         chosen = _prefer(chosen, item)
@@ -339,7 +523,8 @@ def decision_from_fields(
 
     `name` is the subject common name. `san` is subject alternative names,
     separated by a comma or whitespace. The saved `include_sans` flag decides
-    whether those names match a domain rule.
+    whether those names match a domain rule. `issuer` is the SHA-256 of the
+    issuer subject public key, 64 lowercase hex characters.
     """
     name = _field(fields, "name").strip()
     purpose = _field(fields, "eku").strip()
@@ -368,6 +553,13 @@ def decision_from_fields(
             errors.append("purpose is not a key purpose")
         else:
             purposes.append(labelled)
+    issuer = _field(fields, "issuer").strip()
+    issuer_spki: str | None = None
+    if issuer:
+        if _SPKI.fullmatch(issuer) is None:
+            errors.append("issuer spki is 64 lowercase hex characters")
+        else:
+            issuer_spki = issuer
     if errors:
         return refused(errors)
     return decide(
@@ -379,6 +571,8 @@ def decision_from_fields(
         self_issued_ca=_flag(fields, "self-issued-ca"),
         code_signing=_flag(fields, "code-signing"),
         precert_signing=_flag(fields, "precert-signing"),
+        opaque=_flag(fields, "opaque"),
+        issuer_spki=issuer_spki,
     )
 
 
@@ -424,7 +618,27 @@ def form_rows(policy: Mapping[str, Any]) -> dict[str, list[dict[str, Any]]]:
                 domains.append(_form_domain(len(domains), item))
     for _blank in range(BLANK_DOMAINS):
         domains.append(_form_domain(len(domains), {}))
-    return {"classes": classes, "ekus": ekus, "domains": domains}
+    issuers: list[dict[str, Any]] = []
+    issuers_in = policy.get("issuers")
+    if isinstance(issuers_in, Sequence) and not isinstance(issuers_in, str | bytes):
+        for item in issuers_in:
+            if isinstance(item, Mapping):
+                issuers.append(_form_issuer(len(issuers), item))
+    for _blank in range(BLANK_ISSUERS):
+        issuers.append(_form_issuer(len(issuers), {}))
+    pins: list[dict[str, Any]] = []
+    pins_in = policy.get("pins")
+    if isinstance(pins_in, Sequence) and not isinstance(pins_in, str | bytes):
+        for item in pins_in:
+            if isinstance(item, Mapping):
+                pins.append({"index": len(pins), **dict(item)})
+    return {
+        "classes": classes,
+        "ekus": ekus,
+        "domains": domains,
+        "issuers": issuers,
+        "pins": pins,
+    }
 
 
 def form_to_policy(fields: Mapping[str, list[str]]) -> tuple[dict[str, Any], list[str]]:
@@ -442,17 +656,29 @@ def form_to_policy(fields: Mapping[str, list[str]]) -> tuple[dict[str, Any], lis
         classes[class_id] = rule
     ekus, eku_errors = _rows_from_form(fields, "eku", "purpose")
     domains, domain_errors = _rows_from_form(fields, "domain", "name")
+    issuers, issuer_errors = _rows_from_form(fields, "issuer", "spki")
+    pins, pin_errors = _pins_from_form(fields)
     errors.extend(eku_errors)
     errors.extend(domain_errors)
+    errors.extend(issuer_errors)
+    errors.extend(pin_errors)
     draft: dict[str, Any] = {
         "schema": SCHEMA,
         "classes": classes,
         "ekus": ekus,
         "domains": domains,
+        "issuers": issuers,
+        "pins": pins,
         "include_sans": _field(fields, "include_sans") == "1",
         "limits": list(LIMITS),
         "may_claim_absent": False,
     }
+    if "opaque_budget_gib" in fields:
+        budget_text = _field(fields, "opaque_budget_gib").strip()
+        if _NUMBER.fullmatch(budget_text) and 1 <= int(budget_text) <= MAX_OPAQUE_BUDGET_GIB:
+            draft["opaque_budget_gib"] = int(budget_text)
+        else:
+            errors.append("unreadable sample budget is a whole number of gibibytes from 1 to 64")
     if errors:
         return draft, errors
     canonical, parse_errors = parse_policy(draft)
@@ -555,6 +781,15 @@ def domain_matches(pattern: str, host: str) -> bool:
     return bool(label) and "." not in label and not label.startswith("*.")
 
 
+def _default_class(class_id: str) -> dict[str, Any]:
+    """The starting rule for one class."""
+    if class_id == "other":
+        return _rule("index")
+    if class_id == "opaque":
+        return _rule("sample", keep_days=OPAQUE_KEEP_DAYS, sample_percent=OPAQUE_SAMPLE_PERCENT)
+    return _rule("body")
+
+
 def _rule(
     keep: str, *, keep_days: int | None = None, sample_percent: int | None = None
 ) -> dict[str, Any]:
@@ -646,7 +881,41 @@ def _parse_named(
         rule, row_errors = _parse_rule({field: item.get(field) for field in _RULE_KEYS}, name)
         errors.extend(row_errors)
         rows.append({key: name, **rule})
-    rows.sort(key=lambda item: str(item[key]))
+    # example.org leads the watchlist. The other names stay alphabetical so a
+    # saved file does not depend on the order the form posted.
+    if key == "name":
+        rows.sort(key=lambda item: (item[key] != "example.org", str(item[key])))
+    else:
+        rows.sort(key=lambda item: str(item[key]))
+    return rows, errors
+
+
+def _parse_issuers(value: object) -> tuple[list[dict[str, Any]], list[str]]:
+    """Issuer watches. A missing list is the caller's concern; this refuses a bad one."""
+    errors: list[str] = []
+    if not isinstance(value, list):
+        return [], ["issuer rules are a list"]
+    if len(value) > MAX_ISSUERS:
+        errors.append(f"issuer rules are limited to {MAX_ISSUERS}")
+    rows: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    allowed = _RULE_KEYS | {"spki"}
+    for item in value:
+        if not isinstance(item, Mapping) or set(item) != allowed:
+            errors.append("an issuer rule has the wrong fields")
+            continue
+        raw = item.get("spki")
+        if not isinstance(raw, str) or _SPKI.fullmatch(raw) is None:
+            errors.append("issuer spki is 64 lowercase hex characters")
+            continue
+        if raw in seen:
+            errors.append("duplicate issuer")
+            continue
+        seen.add(raw)
+        rule, row_errors = _parse_rule({field: item.get(field) for field in _RULE_KEYS}, raw)
+        errors.extend(row_errors)
+        rows.append({"spki": raw, **rule})
+    rows.sort(key=lambda item: str(item["spki"]))
     return rows, errors
 
 
@@ -697,7 +966,7 @@ def _rows_from_form(
         if matched is None or matched.group(1) != kind:
             continue
         index = int(matched.group(2))
-        if index > MAX_DOMAINS + BLANK_DOMAINS + MAX_EKUS:
+        if index > _FORM_INDEX_CAP:
             continue
         grouped.setdefault(index, {})[matched.group(3)] = values[0] if values else ""
     errors: list[str] = []
@@ -715,15 +984,14 @@ def _rows_from_form(
             errors.append(f"{raw} has no rule")
             continue
         if keep and not raw:
-            errors.append(f"a {kind} row has a rule and no name")
+            if kind == "issuer":
+                errors.append("an issuer row has a rule and no SPKI")
+            else:
+                errors.append(f"a {kind} row has a rule and no name")
             continue
-        name = _purpose(raw) if kind == "eku" else canonical_domain(raw)
+        name = _row_name(kind, raw)
         if name is None:
-            errors.append(
-                "purpose is not a key purpose"
-                if kind == "eku"
-                else "domain is not a DNS reference name"
-            )
+            errors.append(_row_name_error(kind))
             rows.append({key: raw, **_rule(keep if keep in KEEPS else "index")})
             continue
         if name in seen:
@@ -748,6 +1016,22 @@ def _form_purpose(index: int, purpose: str, rule: Mapping[str, Any] | None) -> d
     }
 
 
+def _row_name(kind: str, raw: str) -> str | None:
+    if kind == "eku":
+        return _purpose(raw)
+    if kind == "issuer":
+        return raw if _SPKI.fullmatch(raw) else None
+    return canonical_domain(raw)
+
+
+def _row_name_error(kind: str) -> str:
+    if kind == "eku":
+        return "purpose is not a key purpose"
+    if kind == "issuer":
+        return "issuer spki is 64 lowercase hex characters"
+    return "domain is not a DNS reference name"
+
+
 def _form_domain(index: int, rule: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "index": index,
@@ -756,6 +1040,346 @@ def _form_domain(index: int, rule: Mapping[str, Any]) -> dict[str, Any]:
         "keep_days": rule.get("keep_days"),
         "sample_percent": rule.get("sample_percent"),
     }
+
+
+def _form_issuer(index: int, rule: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "index": index,
+        "spki": rule.get("spki") or "",
+        "keep": rule.get("keep") or "",
+        "keep_days": rule.get("keep_days"),
+        "sample_percent": rule.get("sample_percent"),
+    }
+
+
+_PIN_FIELDS = (
+    "identity",
+    "sha256",
+    "subject_cn",
+    "subject_spki",
+    "descendants",
+    "issuer",
+)
+_PIN_KEYS = frozenset((*_RULE_KEYS, "label", "names", *_PIN_FIELDS))
+_PIN_ROW = re.compile(
+    r"pin\.(\d+)\.(label|identity|sha256|subject_cn|subject_spki|descendants|issuer|names|"
+    r"keep|keep_days|sample_percent)\Z"
+)
+
+
+def pin_from_fields(fields: Mapping[str, list[str]]) -> tuple[dict[str, Any] | None, list[str]]:
+    """One pin posted from a certificate page.
+
+    `take` names the attributes to follow. The values travel beside it. A pin
+    with no checked attribute is refused. The keep is the certificate bytes.
+    """
+    taken = {item for item in fields.get("take", []) if item}
+    if not taken:
+        return None, ["choose an attribute to follow"]
+    known = {*_PIN_FIELDS, "names"}
+    if not taken <= known:
+        return None, ["an attribute to follow is not one this certificate carries"]
+    label = _field(fields, "label").strip()
+    if not label or len(label) > MAX_LABEL or any(char in label for char in "\r\n"):
+        return None, ["a pin needs a label"]
+    values: dict[str, str | None] = {}
+    errors: list[str] = []
+    for key in _PIN_FIELDS:
+        if key not in taken:
+            values[key] = None
+            continue
+        raw = _field(fields, key).strip()
+        if key == "subject_cn":
+            if not raw or len(raw) > MAX_SUBJECT or any(char in raw for char in "\r\n"):
+                errors.append("a pinned subject is empty")
+                values[key] = None
+            else:
+                values[key] = raw
+            continue
+        folded = raw.casefold()
+        if _SPKI.fullmatch(folded) is None:
+            errors.append("a pinned hash is 64 lowercase hex characters")
+            values[key] = None
+        else:
+            values[key] = folded
+    names: list[str] = []
+    if "names" in taken:
+        seen: set[str] = set()
+        for raw in fields.get("name", []):
+            canonical = canonical_domain(raw)
+            if canonical is None or canonical in seen:
+                if canonical is None:
+                    errors.append("a pinned name is not a DNS reference name")
+                continue
+            seen.add(canonical)
+            names.append(canonical)
+        if not names and "a pinned name is not a DNS reference name" not in errors:
+            errors.append("a pinned name is not a DNS reference name")
+    if len(names) > MAX_PIN_NAMES:
+        errors.append(f"a pin names at most {MAX_PIN_NAMES} DNS names")
+    if errors:
+        return None, errors
+    pin = _pin_record(label, _rule("body"), values, names)
+    if not _pin_selected(pin):
+        return None, ["choose an attribute to follow"]
+    return pin, []
+
+
+def add_pin(
+    policy: Mapping[str, Any], pin: Mapping[str, Any]
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """The policy with `pin` added. The same attributes replace the earlier pin."""
+    pins = [item for item in policy.get("pins") or [] if isinstance(item, Mapping)]
+    signature = _pin_signature(pin)
+    replaced = False
+    merged: list[Mapping[str, Any]] = []
+    for existing in pins:
+        if _pin_signature(existing) == signature:
+            merged.append(pin)
+            replaced = True
+        else:
+            merged.append(existing)
+    if not replaced:
+        if len(merged) >= MAX_PINS:
+            return None, [f"pins are limited to {MAX_PINS}"]
+        merged.append(pin)
+    draft = dict(policy)
+    draft["pins"] = merged
+    return parse_policy(draft)
+
+
+def _parse_pins(value: object) -> tuple[list[dict[str, Any]], list[str]]:
+    errors: list[str] = []
+    if not isinstance(value, list):
+        return [], ["pins are a list"]
+    if len(value) > MAX_PINS:
+        errors.append(f"pins are limited to {MAX_PINS}")
+    rows: list[dict[str, Any]] = []
+    seen: set[tuple[object, ...]] = set()
+    for item in value:
+        if not isinstance(item, Mapping) or set(item) != _PIN_KEYS:
+            errors.append("a pin has the wrong fields")
+            continue
+        pin, row_errors = _pin_from_mapping(item)
+        errors.extend(row_errors)
+        if row_errors:
+            continue
+        signature = _pin_signature(pin)
+        if signature in seen:
+            errors.append("duplicate pin")
+            continue
+        seen.add(signature)
+        rows.append(pin)
+    rows.sort(key=lambda item: (str(item["label"]).casefold(), _pin_signature(item)))
+    return rows, errors
+
+
+def _pins_from_form(fields: Mapping[str, list[str]]) -> tuple[list[dict[str, Any]], list[str]]:
+    grouped: dict[int, dict[str, str]] = {}
+    for field, values in fields.items():
+        matched = _PIN_ROW.fullmatch(field)
+        if matched is None:
+            continue
+        index = int(matched.group(1))
+        if index > MAX_PINS:
+            continue
+        grouped.setdefault(index, {})[matched.group(2)] = values[0] if values else ""
+    errors: list[str] = []
+    rows: list[dict[str, Any]] = []
+    for index in sorted(grouped):
+        item = grouped[index]
+        keep = item.get("keep", "").strip()
+        if keep == "":
+            continue
+        label = item.get("label", "").strip()
+        values = {key: _optional_pin_value(key, item.get(key, "")) for key in _PIN_FIELDS}
+        if any(values[key] == "" for key in _PIN_FIELDS):
+            errors.append("a pinned hash is 64 lowercase hex characters")
+            continue
+        names = _pin_names(item.get("names", ""))
+        if names is None:
+            errors.append("a pinned name is not a DNS reference name")
+            continue
+        rule, row_errors = _rule_from_text(
+            keep,
+            item.get("keep_days", ""),
+            item.get("sample_percent", ""),
+            label or "pin",
+        )
+        errors.extend(row_errors)
+        pin = _pin_record(label, rule, values, names)
+        if not label or len(label) > MAX_LABEL:
+            errors.append("a pin needs a label")
+            continue
+        if not _pin_selected(pin):
+            errors.append("choose an attribute to follow")
+            continue
+        rows.append(pin)
+    return rows, errors
+
+
+def _pin_from_mapping(item: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    label = item.get("label")
+    errors: list[str] = []
+    if not isinstance(label, str) or not label.strip() or len(label) > MAX_LABEL:
+        errors.append("a pin needs a label")
+        label = ""
+    elif any(char in label for char in "\r\n"):
+        errors.append("a pin needs a label")
+    rule, row_errors = _parse_rule({field: item.get(field) for field in _RULE_KEYS}, label or "pin")
+    errors.extend(row_errors)
+    values: dict[str, str | None] = {}
+    for key in _PIN_FIELDS:
+        raw = item.get(key)
+        if raw is None:
+            values[key] = None
+            continue
+        if not isinstance(raw, str):
+            errors.append("a pin has the wrong fields")
+            values[key] = None
+            continue
+        if key == "subject_cn":
+            if not raw.strip() or len(raw) > MAX_SUBJECT or any(char in raw for char in "\r\n"):
+                errors.append("a pinned subject is empty")
+                values[key] = None
+            else:
+                values[key] = raw
+            continue
+        if _SPKI.fullmatch(raw) is None:
+            errors.append("a pinned hash is 64 lowercase hex characters")
+            values[key] = None
+        else:
+            values[key] = raw
+    names_raw = item.get("names")
+    names: list[str] = []
+    if not isinstance(names_raw, list):
+        errors.append("a pin has the wrong fields")
+    else:
+        seen: set[str] = set()
+        for raw in names_raw:
+            canonical = canonical_domain(raw) if isinstance(raw, str) else None
+            if canonical is None or canonical in seen:
+                errors.append("a pinned name is not a DNS reference name")
+                continue
+            seen.add(canonical)
+            names.append(canonical)
+        if len(names) > MAX_PIN_NAMES:
+            errors.append(f"a pin names at most {MAX_PIN_NAMES} DNS names")
+    pin = _pin_record(str(label).strip(), rule, values, names)
+    if not _pin_selected(pin):
+        errors.append("choose an attribute to follow")
+    return pin, errors
+
+
+def _pin_record(
+    label: str,
+    rule: Mapping[str, Any],
+    values: Mapping[str, str | None],
+    names: Sequence[str],
+) -> dict[str, Any]:
+    pin: dict[str, Any] = {
+        "label": label,
+        "keep": rule.get("keep"),
+        "keep_days": rule.get("keep_days"),
+        "sample_percent": rule.get("sample_percent"),
+        "names": list(names),
+    }
+    for key in _PIN_FIELDS:
+        pin[key] = values.get(key)
+    return pin
+
+
+def _optional_pin_value(key: str, raw: str) -> str | None:
+    text = raw.strip()
+    if text == "":
+        return None
+    if key == "subject_cn":
+        if len(text) > MAX_SUBJECT or any(char in text for char in "\r\n"):
+            return ""
+        return text
+    folded = text.casefold()
+    if _SPKI.fullmatch(folded) is None:
+        return ""
+    return folded
+
+
+def _pin_names(text: str) -> list[str] | None:
+    if text.strip() == "":
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for raw in text.split(","):
+        canonical = canonical_domain(raw)
+        if canonical is None or canonical in seen:
+            if canonical is None and raw.strip():
+                return None
+            continue
+        seen.add(canonical)
+        found.append(canonical)
+    return found
+
+
+def _pin_selected(pin: Mapping[str, Any]) -> bool:
+    if any(isinstance(pin.get(key), str) and pin.get(key) for key in _PIN_FIELDS):
+        return True
+    names = pin.get("names")
+    return isinstance(names, list) and len(names) > 0
+
+
+def _pin_signature(pin: Mapping[str, Any]) -> tuple[object, ...]:
+    names = pin.get("names")
+    listed = tuple(names) if isinstance(names, list) else ()
+    subject = pin.get("subject_cn")
+    folded = subject.casefold() if isinstance(subject, str) else ""
+
+    def text(key: str) -> str:
+        value = pin.get(key)
+        return value if isinstance(value, str) else ""
+
+    return (
+        text("identity"),
+        text("sha256"),
+        folded,
+        text("subject_spki"),
+        text("descendants"),
+        text("issuer"),
+        listed,
+    )
+
+
+def _pin_matches(
+    pin: Mapping[str, Any],
+    *,
+    identity: str | None,
+    sha256: str | None,
+    subject_cn: str | None,
+    subject_spki: str | None,
+    issuer_spki: str | None,
+    hosts: Sequence[str],
+) -> bool:
+    if isinstance(pin.get("identity"), str) and identity == pin["identity"]:
+        return True
+    if isinstance(pin.get("sha256"), str) and sha256 == pin["sha256"]:
+        return True
+    pinned_subject = pin.get("subject_cn")
+    if (
+        isinstance(pinned_subject, str)
+        and isinstance(subject_cn, str)
+        and pinned_subject.casefold() == subject_cn.casefold()
+    ):
+        return True
+    if isinstance(pin.get("subject_spki"), str) and subject_spki == pin["subject_spki"]:
+        return True
+    if isinstance(pin.get("descendants"), str) and issuer_spki == pin["descendants"]:
+        return True
+    if isinstance(pin.get("issuer"), str) and issuer_spki == pin["issuer"]:
+        return True
+    names = pin.get("names")
+    if isinstance(names, list):
+        for pattern in names:
+            if isinstance(pattern, str) and any(domain_matches(pattern, host) for host in hosts):
+                return True
+    return False
 
 
 def _picked(source: str, value: str, rule: Mapping[str, Any]) -> dict[str, Any]:

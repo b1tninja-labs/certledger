@@ -12,15 +12,23 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import pytest
+
+from certledger.queryhtml import render_html
 from certledger.queryserve import listening
 from certledger.retention import (
+    RetentionRejected,
+    add_pin,
     decide,
     decision_from_fields,
     default_policy,
     domain_matches,
     form_rows,
     form_to_policy,
+    load_policy,
     parse_policy,
+    pin_from_fields,
+    save_policy,
 )
 
 _COVERAGE = {"schema": "certledger.query-cover/1", "may_claim_absent": False}
@@ -29,6 +37,11 @@ _COVERAGE = {"schema": "certledger.query-cover/1", "may_claim_absent": False}
 def test_the_strongest_rule_wins_and_a_pointer_does_not_weaken_a_class() -> None:
     policy = default_policy()
     names = [row["name"] for row in policy["domains"]]
+    assert names[0] == "example.org"
+    assert "www.kernel.org" in names
+    assert "kernel.org" in names
+    assert "*.kernel.org" in names
+    assert "deb.debian.org" in names
     assert "pypi.org" in names
     assert "files.pythonhosted.org" in names
     assert "github.com" in names
@@ -37,6 +50,15 @@ def test_the_strongest_rule_wins_and_a_pointer_does_not_weaken_a_class() -> None
     assert kept["keep"] == "body"
     assert kept["chosen"] == {"source": "domain", "value": "pypi.org"}
     assert kept["may_claim_absent"] is False
+
+    parent = decide(policy, dns_names=["kernel.org"])
+    assert parent["keep"] == "body"
+    assert parent["chosen"] == {"source": "domain", "value": "kernel.org"}
+    sibling = decide(policy, dns_names=["ftp.kernel.org"])
+    assert sibling["keep"] == "body"
+    assert sibling["chosen"] == {"source": "domain", "value": "*.kernel.org"}
+    deeper = decide(policy, dns_names=["a.b.kernel.org"])
+    assert deeper["chosen"] == {"source": "class", "value": "other"}
 
     floor = decide(policy, dns_names=["example.com"])
     assert floor["keep"] == "index"
@@ -122,6 +144,33 @@ def test_include_sans_matches_a_subject_alternative_name_when_the_option_is_on()
     assert bare["include_sans"] is False
 
 
+def test_an_unreadable_entry_is_a_sample_and_a_watch_still_wins() -> None:
+    policy = default_policy()
+    sampled = decide(policy, opaque=True)
+    assert sampled["keep"] == "sample"
+    assert sampled["keep_days"] == 90
+    assert sampled["sample_percent"] == 10
+    assert sampled["chosen"] == {"source": "class", "value": "opaque"}
+    kept = decide(policy, opaque=True, dns_names=["pypi.org"])
+    assert kept["keep"] == "body"
+    assert kept["chosen"]["source"] == "domain"
+    ca = decide(policy, opaque=True, subordinate_ca=True)
+    assert ca["keep"] == "body"
+    assert ca["chosen"] == {"source": "class", "value": "subordinate-ca"}
+
+    older = default_policy()
+    del older["classes"]["opaque"]
+    del older["opaque_budget_gib"]
+    parsed, errors = parse_policy(older)
+    assert errors == []
+    assert parsed is not None
+    assert parsed["classes"]["opaque"]["sample_percent"] == 10
+    assert parsed["opaque_budget_gib"] == 4
+    refused, problems = parse_policy({**default_policy(), "opaque_budget_gib": 0})
+    assert refused is None
+    assert problems
+
+
 def test_the_admin_page_saves_a_policy_and_refuses_another_site(tmp_path: Path) -> None:
     path = tmp_path / "retention.json"
     index = tmp_path / "index.sqlite"
@@ -133,6 +182,12 @@ def test_the_admin_page_saves_a_policy_and_refuses_another_site(tmp_path: Path) 
         assert document["include_sans"] is True
         assert document["classes"]["subordinate-ca"]["keep"] == "body"
         assert document["classes"]["other"]["keep"] == "index"
+        assert document["classes"]["opaque"] == {
+            "keep": "sample",
+            "keep_days": 90,
+            "sample_percent": 10,
+        }
+        assert document["opaque_budget_gib"] == 4
         assert not path.is_file()
 
         page = _get_html(port, "/admin")
@@ -144,8 +199,10 @@ def test_the_admin_page_saves_a_policy_and_refuses_another_site(tmp_path: Path) 
         assert "Subject Alternative Names" in page
         assert 'name="san"' in page
         assert "Subject alternative names count when that option is checked." in page
+        assert "Unreadable entry" in page
+        assert 'name="opaque_budget_gib"' in page
 
-        body = _form(default_policy(), other="days", extra_domain="example.org")
+        body = _form(default_policy(), other="days", extra_domain="added.example.net")
         status, refused = _post(port, body, origin="http://evil.example")
         assert status == 400
         assert refused["grade"] == "refused"
@@ -158,8 +215,9 @@ def test_the_admin_page_saves_a_policy_and_refuses_another_site(tmp_path: Path) 
             "keep_days": 45,
             "sample_percent": None,
         }
+        assert saved["domains"][0]["name"] == "example.org"
         assert any(
-            row["name"] == "example.org" and row["keep"] == "body" for row in saved["domains"]
+            row["name"] == "added.example.net" and row["keep"] == "body" for row in saved["domains"]
         )
         assert any(row["name"] == "pypi.org" for row in saved["domains"])
         assert saved["include_sans"] is True
@@ -215,8 +273,14 @@ def _form(policy: dict[str, Any], *, other: str, extra_domain: str) -> bytes:
     for row in rows["classes"]:
         keep = other if row["id"] == "other" else str(row["keep"])
         fields.append((f"class.{row['id']}.keep", keep))
-        fields.append((f"class.{row['id']}.keep_days", "45" if keep == "days" else ""))
-        fields.append((f"class.{row['id']}.sample_percent", ""))
+        days = "45" if keep == "days" and row["id"] == "other" else _text(row["keep_days"])
+        fields.append((f"class.{row['id']}.keep_days", days))
+        fields.append(
+            (
+                f"class.{row['id']}.sample_percent",
+                "" if keep != "sample" else _text(row["sample_percent"]),
+            )
+        )
     for row in rows["ekus"]:
         fields.append((f"eku.{row['index']}.purpose", str(row["purpose"])))
         fields.append((f"eku.{row['index']}.keep", str(row["keep"])))
@@ -235,6 +299,11 @@ def _form(policy: dict[str, Any], *, other: str, extra_domain: str) -> bytes:
         fields.append((f"domain.{row['index']}.keep_days", _text(row["keep_days"])))
         fields.append((f"domain.{row['index']}.sample_percent", _text(row["sample_percent"])))
     assert placed
+    for row in rows["issuers"]:
+        fields.append((f"issuer.{row['index']}.spki", str(row["spki"])))
+        fields.append((f"issuer.{row['index']}.keep", str(row["keep"])))
+        fields.append((f"issuer.{row['index']}.keep_days", _text(row["keep_days"])))
+        fields.append((f"issuer.{row['index']}.sample_percent", _text(row["sample_percent"])))
     fields.append(("include_sans", "1"))
     return "&".join(
         quote(key, safe="") + "=" + quote(value, safe="") for key, value in fields
@@ -298,3 +367,260 @@ def _post_path(
     parsed = json.loads(payload.decode("ascii"))
     assert isinstance(parsed, dict)
     return status, parsed
+
+
+def test_default_ca_classes_stay_body_and_an_issuer_watch_does_not_weaken_them() -> None:
+    policy = default_policy()
+    assert policy["classes"]["subordinate-ca"]["keep"] == "body"
+    assert policy["classes"]["self-issued-ca"]["keep"] == "body"
+    assert policy["classes"]["subordinate-ca"]["keep_days"] is None
+    assert policy["classes"]["self-issued-ca"]["keep_days"] is None
+    assert policy["issuers"] == []
+    held = decide(policy, subordinate_ca=True)
+    assert held["keep"] == "body"
+    assert held["keep_days"] is None
+    assert decide(policy, self_issued_ca=True)["keep"] == "body"
+
+    spki = "ab" * 32
+    watched = default_policy()
+    watched["issuers"] = [{"spki": spki, "keep": "body", "keep_days": None, "sample_percent": None}]
+    parsed, errors = parse_policy(watched)
+    assert errors == []
+    assert parsed is not None
+    kept = decide(parsed, issuer_spki=spki)
+    assert kept["keep"] == "body"
+    assert kept["keep_days"] is None
+    assert kept["chosen"] == {"source": "issuer", "value": spki}
+    assert kept["may_claim_absent"] is False
+    other = decide(parsed, issuer_spki="cd" * 32)
+    assert other["keep"] == "index"
+    assert other["chosen"] == {"source": "class", "value": "other"}
+    checked = decision_from_fields(parsed, {"issuer": [spki]})
+    assert checked["chosen"] == {"source": "issuer", "value": spki}
+    refused = decision_from_fields(parsed, {"issuer": ["ZZ"]})
+    assert refused["grade"] == "refused"
+
+    weakened = default_policy()
+    weakened["issuers"] = [
+        {"spki": spki, "keep": "index", "keep_days": None, "sample_percent": None}
+    ]
+    parsed, errors = parse_policy(weakened)
+    assert errors == []
+    assert parsed is not None
+    ca = decide(parsed, issuer_spki=spki, subordinate_ca=True)
+    assert ca["keep"] == "body"
+    assert ca["keep_days"] is None
+    assert ca["chosen"] == {"source": "class", "value": "subordinate-ca"}
+
+    page = render_html(
+        {"schema": "certledger.admin/1", "policy": default_policy(), "errors": [], "saved": False},
+        "/admin",
+    ).decode("utf-8")
+    assert "Subordinate CAs and self-issued CAs are kept as bytes with no day limit." in page
+    assert 'name="issuer.0.spki"' in page
+    assert 'name="issuer"' in page
+
+    fields: dict[str, list[str]] = {"include_sans": ["1"]}
+    for class_id, rule in policy["classes"].items():
+        fields[f"class.{class_id}.keep"] = [str(rule["keep"])]
+        fields[f"class.{class_id}.keep_days"] = [_text(rule["keep_days"])]
+        fields[f"class.{class_id}.sample_percent"] = [_text(rule["sample_percent"])]
+    fields["issuer.0.spki"] = [spki]
+    fields["issuer.0.keep"] = ["body"]
+    fields["issuer.0.keep_days"] = [""]
+    fields["issuer.0.sample_percent"] = [""]
+    saved, form_errors = form_to_policy(fields)
+    assert form_errors == []
+    assert saved["issuers"] == [
+        {"spki": spki, "keep": "body", "keep_days": None, "sample_percent": None}
+    ]
+    assert saved["classes"]["self-issued-ca"]["keep"] == "body"
+    fields["issuer.1.spki"] = [spki]
+    fields["issuer.1.keep"] = ["index"]
+    _duplicate, duplicate_errors = form_to_policy(fields)
+    assert "duplicate issuer" in duplicate_errors
+
+
+def test_a_pin_follows_the_attributes_that_were_checked() -> None:
+    policy = default_policy()
+    assert policy["pins"] == []
+    key = "ab" * 32
+    identity = "cd" * 32
+    pin, errors = pin_from_fields(
+        {
+            "label": ["Rockstar Games, Inc."],
+            "take": ["subject_cn", "descendants", "names"],
+            "subject_cn": ["Rockstar Games, Inc."],
+            "descendants": [key],
+            "name": ["games.example"],
+            "identity": [identity],
+        }
+    )
+    assert errors == []
+    assert pin is not None
+    assert pin["identity"] is None
+    assert pin["subject_cn"] == "Rockstar Games, Inc."
+    assert pin["descendants"] == key
+    assert pin["names"] == ["games.example"]
+    saved, pin_errors = add_pin(policy, pin)
+    assert pin_errors == []
+    assert saved is not None
+    followed = decide(
+        saved,
+        subject_cn="Rockstar Games, Inc.",
+        issuer_spki="11" * 32,
+        subordinate_ca=False,
+    )
+    assert followed["chosen"] == {"source": "pin", "value": "Rockstar Games, Inc."}
+    assert followed["keep"] == "body"
+    child = decide(saved, issuer_spki=key, subject_cn="Other")
+    assert child["chosen"]["source"] == "pin"
+    named = decide(saved, dns_names=["games.example"])
+    assert named["chosen"]["source"] == "pin"
+    other = decide(saved, identity=identity, subject_cn="Other", issuer_spki="22" * 32)
+    assert other["chosen"]["source"] != "pin"
+    weakened = dict(saved)
+    weakened["pins"] = [{**pin, "keep": "index", "keep_days": None, "sample_percent": None}]
+    held = decide(weakened, subject_cn="Rockstar Games, Inc.", subordinate_ca=True)
+    assert held["keep"] == "body"
+    assert held["chosen"]["source"] == "class"
+    empty, empty_errors = pin_from_fields({"label": ["Alone"], "take": []})
+    assert empty is None
+    assert empty_errors == ["choose an attribute to follow"]
+
+
+def test_a_file_without_pins_loads_and_a_post_saves_one(tmp_path: Path) -> None:
+    path = tmp_path / "retention.json"
+    index = tmp_path / "index.sqlite"
+    original = default_policy()
+    del original["pins"]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    loaded = load_policy(path)
+    assert loaded["pins"] == []
+    key = "ef" * 32
+    body = "&".join(
+        (
+            "label=Sub+CA",
+            "take=descendants",
+            f"descendants={key}",
+            "back=/leaf/example-log/6",
+        )
+    ).encode("ascii")
+    with listening(index, _COVERAGE, retention_path=path) as (_host, port):
+        client = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            client.request(
+                "POST",
+                "/pin",
+                body=body,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": f"http://127.0.0.1:{port}",
+                    "Content-Length": str(len(body)),
+                },
+            )
+            response = client.getresponse()
+            status = response.status
+            location = response.getheader("Location")
+            response.read()
+        finally:
+            client.close()
+    assert status == 303
+    assert location == "/leaf/example-log/6?pinned=1"
+    stored = load_policy(path)
+    assert stored["pins"][0]["label"] == "Sub CA"
+    assert stored["pins"][0]["descendants"] == key
+    assert stored["pins"][0]["keep"] == "body"
+    page = render_html(
+        {
+            "schema": "certledger.leaf-view/1",
+            "grade": "observed",
+            "log_slug": "example-log",
+            "leaf_index": 6,
+            "subject_cn": ["Sub CA"],
+            "identity": "aa" * 32,
+            "subject_spki": key,
+            "issuer_spki": "12" * 32,
+            "dns_names": ["ca.example"],
+            "may_claim_absent": False,
+        },
+        "/leaf/example-log/6?pinned=1",
+    ).decode("utf-8")
+    assert 'id="pin"' in page
+    assert "Certificates this key issues" in page
+    assert "Pinned. A match of the attributes you chose is kept." in page
+    assert 'href="/leaf/example-log/6#pin">Follow</a>' not in page
+
+
+def test_a_bad_spki_is_refused_and_a_file_without_issuers_still_loads(tmp_path: Path) -> None:
+    path = tmp_path / "retention.json"
+    index = tmp_path / "index.sqlite"
+    original = default_policy()
+    del original["issuers"]
+    path.write_text(json.dumps(original), encoding="utf-8")
+    assert "issuers" not in json.loads(path.read_text(encoding="utf-8"))
+    loaded = load_policy(path)
+    assert loaded["issuers"] == []
+    assert loaded["classes"]["subordinate-ca"]["keep"] == "body"
+    assert loaded["classes"]["self-issued-ca"]["keep"] == "body"
+
+    spki = "ab" * 32
+    watched = loaded
+    watched["issuers"] = [{"spki": spki, "keep": "body", "keep_days": None, "sample_percent": None}]
+    save_policy(path, watched)
+    before = path.read_bytes()
+
+    bad = json.loads(before)
+    bad["issuers"] = [{"spki": "ZZ", "keep": "body", "keep_days": None, "sample_percent": None}]
+    refused_policy, problems = parse_policy(bad)
+    assert refused_policy is None
+    assert "issuer spki is 64 lowercase hex characters" in problems
+    with pytest.raises(RetentionRejected):
+        save_policy(path, bad)
+    assert path.read_bytes() == before
+
+    upper = json.loads(before)
+    upper["issuers"][0]["spki"] = spki.upper()
+    parsed, errors = parse_policy(upper)
+    assert parsed is None
+    assert "issuer spki is 64 lowercase hex characters" in errors
+
+    duplicate = json.loads(before)
+    duplicate["issuers"] = [
+        watched["issuers"][0],
+        {"spki": spki, "keep": "index", "keep_days": None, "sample_percent": None},
+    ]
+    parsed, errors = parse_policy(duplicate)
+    assert parsed is None
+    assert "duplicate issuer" in errors
+
+    too_many = json.loads(before)
+    too_many["issuers"] = [
+        {"spki": f"{i:064x}", "keep": "index", "keep_days": None, "sample_percent": None}
+        for i in range(65)
+    ]
+    with pytest.raises(RetentionRejected):
+        save_policy(path, too_many)
+    assert path.read_bytes() == before
+
+    with listening(index, _COVERAGE, retention_path=path) as (_host, port):
+        status, document = _get(port, "/admin")
+        assert status == 200
+        assert document["issuers"] == [
+            {"spki": spki, "keep": "body", "keep_days": None, "sample_percent": None}
+        ]
+        status, checked = _get(port, f"/admin/check?issuer={spki}")
+        assert status == 200
+        assert checked["keep"] == "body"
+        assert checked["chosen"] == {"source": "issuer", "value": spki}
+        status, bad_check = _get(port, "/admin/check?issuer=ZZ")
+        assert status == 400
+        assert bad_check["grade"] == "refused"
+        status, posted = _post_json(port, json.dumps(bad).encode("ascii"))
+        assert status == 400
+        assert posted["grade"] == "refused"
+    assert path.read_bytes() == before
+
+
+def _post_json(port: int, body: bytes) -> tuple[int, dict[str, Any]]:
+    return _post_path(port, "/admin", body, {"Content-Type": "application/json"})

@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from html import escape
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qsl, urlencode
 
 from .opsstatus import PAUSE_SENTENCE
@@ -162,7 +162,8 @@ def _leaf_pin(document: Mapping[str, Any]) -> dict[str, Any]:
     """Attributes of this leaf the follow form can offer."""
     names = document.get("subject_cn")
     subject = names[0] if isinstance(names, list) and names and isinstance(names[0], str) else ""
-    identity = document.get("identity") if isinstance(document.get("identity"), str) else ""
+    raw_identity = document.get("identity")
+    identity = raw_identity if isinstance(raw_identity, str) else ""
     subject_spki = _hex_value(document.get("subject_spki"))
     issuer_spki = _hex_value(document.get("issuer_spki"))
     dns = document.get("dns_names")
@@ -188,7 +189,8 @@ def _leaf_pin(document: Mapping[str, Any]) -> dict[str, Any]:
 
 def _root_pin(document: Mapping[str, Any]) -> dict[str, Any]:
     sha = _hex_value(document.get("sha256"))
-    subject = document.get("subject") if isinstance(document.get("subject"), str) else ""
+    raw_subject = document.get("subject")
+    subject = raw_subject if isinstance(raw_subject, str) else ""
     common = _common_name(subject) or subject
     subject_spki = _hex_value(document.get("subject_spki"))
     label = common or (f"certificate {sha[:12]}" if sha else "")
@@ -267,7 +269,7 @@ def _answer(document: Mapping[str, Any]) -> str:
     value = query.get("value") if isinstance(query, Mapping) else ""
     title = _QUERY_TITLES.get(value, "") if isinstance(value, str) else ""
     if not title:
-        title = value if isinstance(value, str) and value else kind
+        title = value if isinstance(value, str) and value else cast("str", kind)
     hits = document.get("hits")
     rows = hits if isinstance(hits, list) else []
     body: list[str] = []
@@ -841,7 +843,7 @@ def _depth_count(query: Mapping[str, str]) -> int | None:
 def _listed_count(by_operator: Mapping[str, Any], name: str) -> int:
     if name == "":
         return 0
-    count = by_operator.get(name, 0)
+    count: object = by_operator.get(name, 0)
     if isinstance(count, bool) or not isinstance(count, int):
         return 0
     return count
@@ -1195,7 +1197,8 @@ def _gap_certs(rows: object) -> str:
         if not isinstance(row, Mapping):
             continue
         sha = row.get("sha256")
-        subject = row.get("subject") if isinstance(row.get("subject"), str) else ""
+        raw_subject = row.get("subject")
+        subject = raw_subject if isinstance(raw_subject, str) else ""
         if not isinstance(sha, str) or len(sha) != 64:
             continue
         label = _gap_label(subject) or sha[:16]
@@ -1314,7 +1317,8 @@ def _within_sides(rows: object) -> list[str]:
         others = _within_others(row.get("others"), row.get("holders"))
         if not holders or not names:
             continue
-        count = len(row.get("certificates")) if isinstance(row.get("certificates"), list) else 0
+        listed = row.get("certificates")
+        count = len(listed) if isinstance(listed, list) else 0
         noun = "certificate" if count == 1 else "certificates"
         further = f" {others}." if others else ""
         items.append(
@@ -1489,7 +1493,7 @@ def _fanout_pairs(pairs: list[Any]) -> str:
 def _matrix_summary(summary: object, query: Mapping[str, str]) -> str:
     if not isinstance(summary, Mapping):
         return ""
-    values = [
+    values: list[Any] = [
         summary.get(key)
         for key in ("logs", "operators", "certificates", "two_operators", "one_operator")
     ]
@@ -1902,7 +1906,8 @@ def _operator_heading(operator: Mapping[str, Any], query: Mapping[str, str]) -> 
 def _log_heading(log: Mapping[str, Any]) -> str:
     slug = log.get("slug") if isinstance(log.get("slug"), str) and log.get("slug") else ""
     if not slug:
-        log_id = log.get("log_id") if isinstance(log.get("log_id"), str) else ""
+        raw_log_id = log.get("log_id")
+        log_id = raw_log_id if isinstance(raw_log_id, str) else ""
         slug = log_id[:12]
     description = log.get("description") if isinstance(log.get("description"), str) else ""
     state = log.get("state") if isinstance(log.get("state"), str) else ""
@@ -1977,8 +1982,10 @@ def _mark_cell(href: str, included: bool) -> str:
 
 
 def _root_detail(document: Mapping[str, Any], path: str = "") -> str:
-    sha = document.get("sha256") if isinstance(document.get("sha256"), str) else ""
-    subject = document.get("subject") if isinstance(document.get("subject"), str) else ""
+    raw_sha = document.get("sha256")
+    sha = raw_sha if isinstance(raw_sha, str) else ""
+    raw_subject = document.get("subject")
+    subject = raw_subject if isinstance(raw_subject, str) else ""
     heading = subject or sha or "Root across logs"
     ops = document.get("operators_including")
     logs = document.get("logs_including")

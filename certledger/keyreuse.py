@@ -155,8 +155,8 @@ def _attach_names(connection: sqlite3.Connection, reused: list[dict[str, Any]]) 
             continue
         shared = set.intersection(*sets)
         only: set[str] = set()
-        for item in sets:
-            only |= item - shared
+        for group in sets:
+            only |= group - shared
         gaps[raw.hex()] = (len(only), len(shared), sorted(only)[:NAME_CAP])
     for item in reused:
         unshared, shared_count, sample = gaps.get(str(item["subject_spki_sha256"]), (0, 0, []))

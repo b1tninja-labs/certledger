@@ -10,6 +10,7 @@ import http.client
 import json
 import struct
 from pathlib import Path
+from typing import cast
 
 from conftest import make_ca
 from cryptography import x509
@@ -141,7 +142,7 @@ def test_subordinate_ca_and_code_signing_are_separate_filters(tmp_path: Path) ->
     assert body["hit_count"] == 1
     assert body["may_claim_absent"] is False
     assert purpose_status == 200
-    assert purpose_body["query"]["value"] == "codeSigning"
+    assert cast(dict[str, object], purpose_body["query"])["value"] == "codeSigning"
     assert filter_status == 200
     assert filter_body["hit_count"] == purpose_body["hit_count"] == 1
     assert usage_status == 200

@@ -6,6 +6,7 @@ Nothing here fetches, and nothing reads `CERTLEDGER_DATA`. The index is a file u
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 from certledger.entries import leaf_timestamp_ms
@@ -119,7 +120,7 @@ def _closed(slug: str, cursor: int, tree_size: int) -> dict[str, object]:
 
 
 def _leaf(
-    connection: object,
+    connection: sqlite3.Connection,
     slug: str,
     index: int,
     identity: bytes,

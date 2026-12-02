@@ -181,7 +181,7 @@ def _open_records(slug_dir: Path, schema: object) -> Iterator[EntryRecord] | Non
     log_id = parse_log_id(cursor.get("log_id"))
     receipt = preserve_receipt(_origin(cursor), started_utc=_text(cursor.get("started_utc")))
 
-    def _tiles() -> object:
+    def _tiles() -> Iterator[EntryRecord]:
         tiles = iter_tile_leaves(slug_dir)
         try:
             for tile_index, position, tile_leaf in tiles:

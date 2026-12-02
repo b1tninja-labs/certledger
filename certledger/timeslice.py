@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, cast
 
 from .queryschema import forbidden_strings
 
@@ -206,9 +206,9 @@ def _heads(slug: str, value: object) -> list[dict[str, Any]]:
 
 
 def _window(start: object, end: object) -> tuple[int, int]:
-    if not _whole(start) or not _whole(end) or start >= end:
+    if not _whole(start) or not _whole(end) or cast(int, start) >= cast(int, end):
         raise ValueError("a slice needs start_ms and end_ms, with start_ms < end_ms")
-    return start, end
+    return cast(int, start), cast(int, end)
 
 
 def _whole(value: object) -> bool:

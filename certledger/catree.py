@@ -125,7 +125,7 @@ def tree_from_catalog(
             "children": nested,
         }
         if root_logs is not None:
-            named = [
+            named: list[dict[str, Any]] = [
                 {"sha256": sha, "logs": int(root_logs[sha])}
                 for sha in certificates
                 if sha in root_logs and isinstance(root_logs[sha], int)

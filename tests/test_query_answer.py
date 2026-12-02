@@ -12,7 +12,7 @@ import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from certledger.queryanswer import (
     HIT_KEYS,
@@ -388,7 +388,7 @@ def test_logs_count_coverage_rows_and_do_not_read_leaves(tmp_path: Path) -> None
     assert mixed["hit_count"] == 2
     assert mixed["hits"] == []
     assert all(row["complete"] is False for row in mixed["coverage"]["logs"])
-    assert both["logs"][0]["complete"] is True
+    assert cast(list[dict[str, Any]], both["logs"])[0]["complete"] is True
     for document in (observed, quiet, none, mixed):
         assert validate(document) == []
 

@@ -1192,8 +1192,8 @@ def _pins_from_form(fields: Mapping[str, list[str]]) -> tuple[list[dict[str, Any
         if keep == "":
             continue
         label = item.get("label", "").strip()
-        values = {key: _optional_pin_value(key, item.get(key, "")) for key in _PIN_FIELDS}
-        if any(values[key] == "" for key in _PIN_FIELDS):
+        pin_values = {key: _optional_pin_value(key, item.get(key, "")) for key in _PIN_FIELDS}
+        if any(pin_values[key] == "" for key in _PIN_FIELDS):
             errors.append("a pinned hash is 64 lowercase hex characters")
             continue
         names = _pin_names(item.get("names", ""))
@@ -1207,7 +1207,7 @@ def _pins_from_form(fields: Mapping[str, list[str]]) -> tuple[list[dict[str, Any
             label or "pin",
         )
         errors.extend(row_errors)
-        pin = _pin_record(label, rule, values, names)
+        pin = _pin_record(label, rule, pin_values, names)
         if not label or len(label) > MAX_LABEL:
             errors.append("a pin needs a label")
             continue

@@ -30,25 +30,25 @@ output, whose `span sha256` lets a reader check that the cited text has not move
 
 ```
 # RFC 9162§2.1.3.2¶2 "Verifying an Inclusion Proof" lines 442-471 — Certificate Transparency Version 2.0 (2021-12, EXPERIMENTAL, current)
-# https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.3.2-2 | errata: 0 verified (1 on file) | span sha256:9965ec7a7ad72d76
+# https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.3.2-2 | errata: 0 verified (eid 8670, Held for Document Update Editorial, section 2.1.3.2), read 2026-11-21 | span sha256:9965ec7a7ad72d76
 # RFC 9162 §2.1.4.2 "Verifying Consistency between Two Tree Heads" — Certificate Transparency Version 2.0 (2021-12, EXPERIMENTAL, current)
-# https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.4.2 | errata: 0 verified (1 on file) | span sha256:bd6b93ba31f749c2
+# https://www.rfc-editor.org/rfc/rfc9162.html#section-2.1.4.2 | errata: 0 verified (eid 8670, Held for Document Update Editorial, section 2.1.3.2, on its own section and not on the cited section), read 2026-11-21 | span sha256:bd6b93ba31f749c2
 # RFC 9162§4.4¶1 "Log ID" lines 939-951 — Certificate Transparency Version 2.0 (2021-12, EXPERIMENTAL, current)
-# https://www.rfc-editor.org/rfc/rfc9162.html#section-4.4-1 | errata: 0 verified (1 on file) | span sha256:d18d1435f6cbc3a6
+# https://www.rfc-editor.org/rfc/rfc9162.html#section-4.4-1 | errata: 0 verified (eid 8670, Held for Document Update Editorial, section 2.1.3.2, on its own section and not on the cited section), read 2026-11-21 | span sha256:d18d1435f6cbc3a6
 # RFC 9162§5.6¶9 "Retrieve Entries and STH from Log" lines 1664-1666 — Certificate Transparency Version 2.0 (2021-12, EXPERIMENTAL, current)
-# https://www.rfc-editor.org/rfc/rfc9162.html#section-5.6-9 | errata: 0 verified (1 on file) | span sha256:3d9e3102f22def09
+# https://www.rfc-editor.org/rfc/rfc9162.html#section-5.6-9 | errata: 0 verified (eid 8670, Held for Document Update Editorial, section 2.1.3.2, on its own section and not on the cited section), read 2026-11-21 | span sha256:3d9e3102f22def09
 # RFC 6962§3.2¶7 "Structure of the Signed Certificate Timestamp" lines 655-656 — Certificate Transparency (2013-06, EXPERIMENTAL, OBSOLETE by RFC9162)
-# https://www.rfc-editor.org/rfc/rfc6962.html#section-3.2 | errata: 1 verified elsewhere, none on this section | span sha256:5dd8db567e0cc380
+# https://www.rfc-editor.org/rfc/rfc6962.html#section-3.2 | errata: eid 3686, Verified Technical, section 4.2, on its own section and not on the cited section, read 2026-11-21 | span sha256:5dd8db567e0cc380
 # RFC 6962§4.6¶9 "Retrieve Entries from Log" lines 1111-1118 — Certificate Transparency (2013-06, EXPERIMENTAL, OBSOLETE by RFC9162)
-# https://www.rfc-editor.org/rfc/rfc6962.html#section-4.6 | errata: 1 verified elsewhere, none on this section | span sha256:e7704fa59fd75b52
+# https://www.rfc-editor.org/rfc/rfc6962.html#section-4.6 | errata: eid 3686, Verified Technical, section 4.2, on its own section and not on the cited section, read 2026-11-21 | span sha256:e7704fa59fd75b52
 # RFC 6962§4.7¶1 "Retrieve Accepted Root Certificates" lines 1149-1149 — Certificate Transparency (2013-06, EXPERIMENTAL, OBSOLETE by RFC9162)
-# https://www.rfc-editor.org/rfc/rfc6962.html#section-4.7 | errata: 1 verified elsewhere, none on this section | span sha256:2ec8d06b2e603eb2
+# https://www.rfc-editor.org/rfc/rfc6962.html#section-4.7 | errata: eid 3686, Verified Technical, section 4.2, on its own section and not on the cited section, read 2026-11-21 | span sha256:2ec8d06b2e603eb2
 # RFC 5280§4.2.1.9¶7 "Basic Constraints" lines 2239-2241 — Internet X.509 Public Key Infrastructure Certificate and Certificate Revocation List (CRL) Profile (2008-05, PROPOSED STANDARD, current)
-# https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2.1.9 | errata: 6 verified elsewhere, none on this section | span sha256:53a049e0f2d1dfd4
+# https://www.rfc-editor.org/rfc/rfc5280.html#section-4.2.1.9 | errata: eid 3579, Verified Editorial, section 4.2.1.4; eid 5802, Verified Technical, section 4.2.1.12; eid 5938, Verified Technical, section 6.1; eid 6414, Verified Technical, section 4.2.1.12; eid 7658, Verified Editorial, section 7.1; eid 7661, Verified Technical, section 3.5; each on its own section and not on the cited section, read 2026-11-21 | span sha256:53a049e0f2d1dfd4
 # RFC 9525§6.3¶5 "Matching the DNS Domain Name Portion" lines 837-840 — Service Identity in TLS (2023-11, PROPOSED STANDARD, current)
-# https://www.rfc-editor.org/rfc/rfc9525.html#section-6.3-5 | errata: 0 verified (1 on file) | span sha256:59d5c0235e04f7e6
+# https://www.rfc-editor.org/rfc/rfc9525.html#section-6.3-5 | errata: 0 verified (eid 8173, Held for Document Update Editorial, section 6.1.2, on its own section and not on the cited section), read 2026-11-21 | span sha256:59d5c0235e04f7e6
 # RFC 6698§2¶2 "The TLSA Resource Record" lines 356-356 — The DNS-Based Authentication of Named Entities (DANE) Transport Layer Security (TLS) Protocol: TLSA (2012-08, PROPOSED STANDARD, current)
-# https://www.rfc-editor.org/rfc/rfc6698.html#section-2 | errata: 0 verified (1 on file) | span sha256:78859b6e0ad222a0
+# https://www.rfc-editor.org/rfc/rfc6698.html#section-2 | errata: 0 verified (eid 3594, Rejected Technical, section 2.1.1), read 2026-11-21 | span sha256:78859b6e0ad222a0
 # RFC 7671§5.2¶5 "Certificate Usage DANE-TA(2)" lines 657-662 — The DNS-Based Authentication of Named Entities (DANE) Protocol: Updates and Operational Guidance (2015-10, PROPOSED STANDARD, current)
 # https://www.rfc-editor.org/rfc/rfc7671.html#section-5.2 | errata: none (as of 2026-10-29) | span sha256:2a0fdc1f7b2410a1
 # RFC 7671§5.2.2¶2 "Trust Anchor Digests and Server Certificate Chain" lines 710-716 — The DNS-Based Authentication of Named Entities (DANE) Protocol: Updates and Operational Guidance (2015-10, PROPOSED STANDARD, current)
@@ -56,7 +56,7 @@ output, whose `span sha256` lets a reader check that the cited text has not move
 # RFC 7671§5.2.3¶10 "Trust Anchor Public Keys" lines 805-811 — The DNS-Based Authentication of Named Entities (DANE) Protocol: Updates and Operational Guidance (2015-10, PROPOSED STANDARD, current)
 # https://www.rfc-editor.org/rfc/rfc7671.html#section-5.2.3 | errata: none (as of 2026-10-29) | span sha256:2380bbb4a1ac4b1d
 # RFC 9846§4.5.1¶7 "Certificate" lines 2846-2856 — The Transport Layer Security (TLS) Protocol Version 1.3 (2026-07, PROPOSED STANDARD, current)
-# https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5.1-7 | errata: 1 verified elsewhere, none on this section | span sha256:affc65981196e1c9
+# https://www.rfc-editor.org/rfc/rfc9846.html#section-4.5.1-7 | errata: eid 9040, Verified Technical, section E.2, on its own section and not on the cited section, read 2026-11-21 | span sha256:affc65981196e1c9
 cite: Rec. ITU-T X.680 (02/2021) §41.4
 ```
 
@@ -121,6 +121,6 @@ Found outside this file and not yet applied (each file has its own owner):
    `GET .../ct/v1/get-roots`. Its list of RFC 9162 section 5 messages also omits section 5.5.
 4. `ROADMAP.md` (the `namespy` paragraph) cites RFC 6698 section 3 for TLSA as a record type; that is section 2,
    with type code 52 in section 7.1.
-5. `TRUST-MODEL.md` (open assumptions) still says RFC 7218, 7671 and 8749 are "not yet read" and the RFC 6698
-   erratum "has not been opened"; RFC 7671 and 8749 sections are now read and cited, and eid 3594 is recorded
-   above as rejected.
+5. On 2026-11-19, the `TRUST-MODEL.md` section 11 bullet ("Not yet verified") says RFC 7671 and RFC 8749 are
+   read and cited, RFC 7218 is not read in full, and eid 3594 is rejected. RFC 7218 is PROPOSED STANDARD
+   and current.

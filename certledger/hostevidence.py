@@ -33,6 +33,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .coverage import _runs
 from .entries import EntryRecord, EntryStore
 from .names import MAX_NAME_OCTETS, NameIndex, _is_idn, reference_name, wildcard_parents
 from .walk import WalkReport
@@ -74,6 +75,23 @@ class HostEvidence:
     row: dict[str, Any]
 
 
+def _unfetched(positions: Sequence[int], size: int) -> list[list[int]]:
+    """Every range of [0, size) the store does not hold. Derived from the store, not from recorded gaps.
+
+    A resumed pass (`LogWalk.run(start=n)`) records no gap for the prefix it never asked for, so the report's
+    gaps alone would read as "nothing unfetched" over a partial store.
+    """
+    out: list[list[int]] = []
+    cursor = 0
+    for start, end in _runs(positions, size):
+        if start > cursor:
+            out.append([cursor, start])
+        cursor = end
+    if cursor < size:
+        out.append([cursor, size])
+    return out
+
+
 def _coverage(store: EntryStore, walks: Mapping[bytes, WalkReport]) -> dict[str, Any]:
     logs = sorted({record.log_id for record in store.entries()} | set(walks))
     rows: list[dict[str, Any]] = []
@@ -82,14 +100,16 @@ def _coverage(store: EntryStore, walks: Mapping[bytes, WalkReport]) -> dict[str,
         if report is None:
             rows.append({"log_id": log_id.hex(), "walked": False, "complete": False})
             continue
+        positions = store.positions(log_id)
+        unfetched = _unfetched(positions, report.tree_size)
         rows.append(
             {
                 "log_id": log_id.hex(),
                 "walked": True,
                 "complete": report.complete,
                 "tree_size": report.tree_size,
-                "entries_held": report.entries,
-                "unfetched_ranges": [[gap.start, gap.end] for gap in report.gaps],
+                "entries_held": report.tree_size - sum(end - start for start, end in unfetched),
+                "unfetched_ranges": unfetched,
             }
         )
     if not any(row["walked"] for row in rows):

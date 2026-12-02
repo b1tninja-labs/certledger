@@ -22,11 +22,12 @@ Every exchange this pass makes, success or failure, is recorded as a receipt (I6
 fetcher, so the report holds the path, vantage and peer identity of each request and not just the ones that
 produced a gap.
 
-Wire format: RFC 6962 section 4.2 (`get-sth`) and section 4.3 (`get-sth-consistency`, a JSON `consistency` array
-of base64 nodes). The primarysource RFC library was empty when this was written, so those two section numbers
-are those recorded in `docs/rfc-map.md` and `tools/corpus.py`, not re-read; RFC 9162 section 2.1.4.2 is the
-verification, through ctspy. Static/tiled logs belong to `ctspy.tilewatch` and are a separate row; v2 STHs are
-not fetched here.
+Wire format: RFC 6962's `get-sth` endpoint, and `get-sth-consistency` (section 4.4, the number the 2026-11-14
+citation audit checked for `tools/corpus.py`), whose answer is a JSON `consistency` array of base64 nodes. The
+section number of `get-sth` is not cited because it has not been re-read: the primarysource RFC library was empty
+when this was written. A first draft said sections 4.2 and 4.3, and 4.2 cannot be right (RFC 6962 erratum 3686 is
+on submission to a log and sits in section 4.2). RFC 9162 section 2.1.4.2 is the verification, through ctspy.
+Static/tiled logs belong to `ctspy.tilewatch` and are a separate row; v2 STHs are not fetched here.
 
 Known limit: a prior head of size 0 cannot be grown here, because `ctspy.merkle.verify_consistency` requires
 `0 < first`; that surfaces as `CONSISTENCY_FAILED` with the format error, never as an acceptance.
@@ -261,7 +262,7 @@ def _get_json(recorder: _Recorder, url: str) -> _Answer:
 
 
 def _nodes(answer: dict[str, object]) -> tuple[bytes, ...] | None:
-    """RFC 6962 section 4.3: `consistency`, an array of base64 nodes. None if it is not that."""
+    """RFC 6962 `get-sth-consistency`: `consistency`, an array of base64 nodes. None if it is not that."""
     raw = answer.get("consistency")
     if not isinstance(raw, list):
         return None

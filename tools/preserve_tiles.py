@@ -29,10 +29,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT.parent / "ctspy"))
 sys.path.insert(0, str(ROOT))
 
-from certledger.datapath import data_root  # noqa: E402
 from ctspy import checkpoint as ct_checkpoint  # noqa: E402
 from ctspy import tiles as ct_tiles  # noqa: E402
 from ctspy.errors import CtspyError  # noqa: E402
+
+from certledger.datapath import data_root  # noqa: E402
 
 USER_AGENT = "certledger-preserve-tiles/0 (monitor capture; read-only GET)"
 ALL_LOGS_LIST = "https://www.gstatic.com/ct/log_list/v3/all_logs_list.json"

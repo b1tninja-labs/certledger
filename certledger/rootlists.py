@@ -453,7 +453,7 @@ _SOLO_NAME = 12
 _PATTERN_NAME = 8
 
 
-def _few(certs: set[str]) -> list[str]:
+def _few(certs: Set[str]) -> list[str]:
     """The certificates, when there are few enough to name. A longer difference stays a count."""
     if len(certs) < 1 or len(certs) > _NEAR:
         return []
@@ -530,7 +530,7 @@ def _containments(pairs: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             continue
         held.setdefault(inner, []).append(outer)
         size[inner] = shared
-    rows = [
+    rows: list[dict[str, Any]] = [
         {"name": name, "certificates": size[name], "inside": sorted(outers, key=str.casefold)}
         for name, outers in held.items()
     ]
@@ -707,17 +707,17 @@ def _same_lists(
         buckets[key].append(slug)
     groups: list[dict[str, Any]] = []
     sets: list[frozenset[str]] = []
-    for operator, certs in order:
-        slugs = sorted(buckets[(operator, certs)])
+    for operator, group_certs in order:
+        slugs = sorted(buckets[(operator, group_certs)])
         groups.append(
             {
                 "operator": operator,
-                "certificates": len(certs),
+                "certificates": len(group_certs),
                 "slug": slugs[0] if slugs else "",
                 "logs": slugs,
             }
         )
-        sets.append(certs)
+        sets.append(group_certs)
     by_operator: dict[str, list[int]] = {}
     for index, group in enumerate(groups):
         by_operator.setdefault(str(group["operator"]), []).append(index)
@@ -938,13 +938,13 @@ def _organization(subject: str) -> str:
     return ""
 
 
-def _lone_sha(certs: set[str]) -> str:
+def _lone_sha(certs: Set[str]) -> str:
     if len(certs) != 1:
         return ""
     return next(iter(certs))
 
 
-def _lone_subject(certs: set[str], subject_of: Mapping[str, str]) -> str:
+def _lone_subject(certs: Set[str], subject_of: Mapping[str, str]) -> str:
     sha = _lone_sha(certs)
     if sha == "":
         return ""

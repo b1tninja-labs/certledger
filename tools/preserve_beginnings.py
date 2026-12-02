@@ -32,9 +32,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT.parent / "ctspy"))
 sys.path.insert(0, str(ROOT))
 
-from certledger.datapath import data_root  # noqa: E402
 from ctspy import sth as ctsth  # noqa: E402
 from ctspy.ecdsa import EcdsaKey, verify_sha256  # noqa: E402
+
+from certledger.datapath import data_root  # noqa: E402
 
 USER_AGENT = "certledger-preserve/0 (monitor capture; read-only GET)"
 ALL_LOGS_LIST = "https://www.gstatic.com/ct/log_list/v3/all_logs_list.json"
@@ -183,12 +184,7 @@ def find_logs(names: tuple[str, ...] | list[str]) -> list[dict]:
 
 
 def encode_record(index: int, leaf: bytes, extra: bytes) -> bytes:
-    return (
-        RECORD_MAGIC
-        + struct.pack(">QII", index, len(leaf), len(extra))
-        + leaf
-        + extra
-    )
+    return RECORD_MAGIC + struct.pack(">QII", index, len(leaf), len(extra)) + leaf + extra
 
 
 class LogCapture:
@@ -412,7 +408,9 @@ def main(argv: list[str] | None = None) -> int:
                     failures += 1
                     print(f"[{log.get('short')}] FAILED: {exc}", flush=True)
         if failures:
-            print(f"run complete with {failures} failed log(s); wrote {total} new entries", flush=True)
+            print(
+                f"run complete with {failures} failed log(s); wrote {total} new entries", flush=True
+            )
             return 1
     print(f"run complete; wrote {total} new entries", flush=True)
     return 0

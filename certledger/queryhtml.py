@@ -67,7 +67,7 @@ def render_html(document: Mapping[str, Any], path: str) -> bytes:
     elif schema == "certledger.search-rescan/1":
         body = _rescan(document)
         title = "Search rescan"
-    elif schema == "certledger.reissue/1":
+    elif schema == "certledger.reissue/2":
         body = _reissue(document)
         title = "Reissuance"
     elif schema == "certledger.revocation-check/1":

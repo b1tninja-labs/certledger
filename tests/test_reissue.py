@@ -160,6 +160,45 @@ def _certificate_with_crl() -> Certificate:
     return parse_certificate(built.public_bytes(serialization.Encoding.DER))
 
 
+def test_the_pair_list_is_capped_and_says_so_only_past_the_cap(tmp_path: Path) -> None:
+    from certledger.reissue import HIT_CAP
+
+    connection = connect(tmp_path / "index.sqlite")
+    try:
+        issuer = b"" * 32
+        for number in range(HIT_CAP):
+            name = f"n{number:03d}.example"
+            _leaf(connection, issuer, b"" * 32, "log-a", 2 * number, "a", name)
+            _leaf(connection, issuer, b"" * 32, "log-a", 2 * number + 1, "b", name)
+        connection.commit()
+        exact = summarize(connection)
+        extra = "z.example"
+        _leaf(connection, issuer, b"" * 32, "log-a", 1000, "a", extra)
+        _leaf(connection, issuer, b"" * 32, "log-a", 1001, "b", extra)
+        connection.commit()
+        over = summarize(connection)
+    finally:
+        connection.close()
+
+    assert exact["pair_count_shown"] == HIT_CAP
+    assert exact["truncated"] is False
+    assert over["pair_count_shown"] == HIT_CAP
+    assert over["truncated"] is True
+
+
+def test_a_name_that_carries_a_forbidden_phrase_is_refused(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "index.sqlite")
+    try:
+        issuer = b"" * 32
+        _leaf(connection, issuer, b"" * 32, "log-a", 1, "1", "all certificates.example")
+        _leaf(connection, issuer, b"" * 32, "log-a", 2, "2", "all certificates.example")
+        connection.commit()
+        with pytest.raises(ValueError, match="forbidden phrase"):
+            summarize(connection)
+    finally:
+        connection.close()
+
+
 def _leaf(
     connection: sqlite3.Connection,
     issuer: bytes,

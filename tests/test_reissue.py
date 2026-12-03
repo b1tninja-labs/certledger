@@ -63,6 +63,47 @@ def test_two_certificates_under_one_issuer_are_a_pair_and_three_are_not(tmp_path
     assert body["pair_count_shown"] == 2
 
 
+def test_a_pair_reports_the_gap_between_log_timestamps(tmp_path: Path) -> None:
+    connection = connect(tmp_path / "index.sqlite")
+    try:
+        issuer = b"" * 32
+        # Leaf order and clock order are given in different directions on purpose: the
+        # earlier leaf is the lower index, and every gap is later minus earlier.
+        _leaf(connection, issuer, b"" * 32, "log-a", 4, "4", "gap.example")
+        _stamp(connection, "log-a", 4, 1_000_000, 500_000)
+        _leaf(connection, issuer, b"" * 32, "log-a", 9, "9", "gap.example")
+        _stamp(connection, "log-a", 9, 1_090_000, 560_000)
+        _leaf(connection, issuer, b"!" * 32, "log-a", 2, "2", "split.example")
+        _stamp(connection, "log-a", 2, 7_000, 1_000)
+        _leaf(connection, issuer, bytes([34]) * 32, "log-b", 8, "8", "split.example")
+        _stamp(connection, "log-b", 8, 9_000, 2_000)
+        _leaf(connection, issuer, b"1" * 32, "log-a", 5, "5", "unstamped.example")
+        _leaf(connection, issuer, b"2" * 32, "log-a", 6, "6", "unstamped.example")
+        _stamp(connection, "log-a", 6, 5_000, None)
+        for number in range(3):
+            _leaf(
+                connection, issuer, bytes([0x40 + number]) * 32, "log-a", 20 + number, "c", "crowd"
+            )
+            _stamp(connection, "log-a", 20 + number, 1_000 * number, 0)
+        connection.commit()
+        document = summarize(connection)
+    finally:
+        connection.close()
+
+    by_name = {row["name"]: row for row in document["pairs"]}
+    pair = by_name["gap.example"]
+    assert pair["earlier"]["timestamp_ms"] == 1_000_000
+    assert pair["later"]["not_before_ms"] == 560_000
+    assert pair["gap"] == {"timestamp_ms": 90_000, "not_before_ms": 60_000}
+    assert by_name["split.example"]["order"] == "different-logs"
+    assert by_name["split.example"]["gap"] is None
+    assert by_name["unstamped.example"]["gap"] == {"timestamp_ms": None, "not_before_ms": None}
+    assert "crowd" not in by_name
+    assert document["crowded_names"] == 1
+    assert document["schema"] == "certledger.reissue/2"
+    assert document["may_claim_absent"] is False
+
+
 def test_the_certificate_names_the_crl_and_the_reader_does_not_fetch_until_asked() -> None:
     certificate = _certificate_with_crl()
     assert crl_urls(certificate) == ["http://crl.example/list.crl"]
@@ -139,6 +180,15 @@ def _leaf(
     connection.execute(
         "INSERT INTO names (name, log_slug, leaf_index) VALUES (?, ?, ?)",
         (name, slug, index),
+    )
+
+
+def _stamp(
+    connection: sqlite3.Connection, slug: str, index: int, stamp: int | None, not_before: int | None
+) -> None:
+    connection.execute(
+        "UPDATE leaves SET timestamp_ms = ?, not_before_ms = ? WHERE log_slug = ? AND leaf_index = ?",
+        (stamp, not_before, slug, index),
     )
 
 
